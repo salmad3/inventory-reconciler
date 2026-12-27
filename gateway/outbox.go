@@ -24,6 +24,7 @@ const (
 // copied into the queue. The operator owns its directory and all ancestors.
 type outbox struct {
 	root, jobs, done, binding, active string
+	journalFile                       os.FileInfo
 	grouped                           bool
 	limit                             int
 	windowed                          bool
@@ -135,7 +136,8 @@ func openBox(dir string) (*outbox, error) {
 	}
 	store := filepath.Join(dir, groupFile)
 	if b.grouped {
-		if !private(store, false) {
+		b.journalFile, err = os.Lstat(store)
+		if err != nil || !privateInfo(b.journalFile, false) {
 			return nil, errBox
 		}
 	} else if _, err = os.Lstat(store); !errors.Is(err, os.ErrNotExist) {

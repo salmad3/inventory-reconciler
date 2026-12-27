@@ -548,3 +548,46 @@ func TestGroupReplayDoesNotWriteJournal(t *testing.T) {
 		}
 	}
 }
+
+func TestGroupRejectsReplacementJournal(t *testing.T) {
+	for _, replaceDuringCommit := range []bool{false, true} {
+		b := groupedBox(t, "same sender")
+		row, err := b.enqueue(uuid(1), []byte("first"))
+		check(t, err)
+		other := groupedBox(t, "same sender")
+		_, err = other.enqueue(row.ID, row.Body)
+		check(t, err)
+		path := filepath.Join(b.root, groupFile)
+		swap := func() {
+			check(t, os.Rename(path, path+".original"))
+			check(t, os.Rename(filepath.Join(other.root, groupFile), path))
+		}
+		if replaceDuringCommit {
+			err = b.groupTx(true, func(j journal) error {
+				swap()
+				return j.save(row)
+			})
+			if !errors.Is(err, errBox) {
+				t.Fatal("second journal appeared during write", err)
+			}
+		} else {
+			swap()
+		}
+		if _, err := b.pendingIDs(); !errors.Is(err, errBox) {
+			t.Fatal("read a replacement journal", err)
+		}
+		if _, err := b.enqueue(uuid(2), []byte("second")); !errors.Is(err, errBox) {
+			t.Fatal("accepted into replacement", err)
+		}
+		if err := b.finishGroup([]outcome{{row, attempt{ack: acknowledgment{row.ID, fingerprint([]byte("ack"))}}}}); !errors.Is(err, errBox) {
+			t.Fatal("confirmed another queue", err)
+		}
+		reopened, err := openBox(b.root)
+		check(t, err)
+		ids, err := reopened.pendingIDs()
+		check(t, err)
+		if len(ids) != 1 || ids[0] != row.ID {
+			t.Fatal(ids)
+		}
+	}
+}

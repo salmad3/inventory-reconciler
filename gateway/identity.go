@@ -21,7 +21,11 @@ var errIdentity = errors.New("invalid private identity or trust bundle")
 // Refuse a shared key, a hard link or a final symlink even in that directory.
 func private(path string, directory bool) bool {
 	info, err := os.Lstat(path)
-	if err != nil || info.Mode().Perm()&0077 != 0 {
+	return err == nil && privateInfo(info, directory)
+}
+
+func privateInfo(info os.FileInfo, directory bool) bool {
+	if info.Mode().Perm()&0077 != 0 {
 		return false
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)

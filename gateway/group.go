@@ -117,14 +117,22 @@ func (b *outbox) groupTx(write bool, fn func(journal) error) error {
 	defer lock.Close()
 	path := filepath.Join(b.root, groupFile)
 	info, err := os.Lstat(path)
-	if err != nil || info.Size() == 0 || !private(path, false) {
+	if err != nil || !b.sameJournal(info) {
 		return errBox
 	}
 	db, err := bolt.Open(path, 0600, &bolt.Options{
 		ReadOnly: !write,
 		Timeout:  2 * time.Second,
 		OpenFile: func(name string, flags int, mode os.FileMode) (*os.File, error) {
-			return os.OpenFile(name, flags&^os.O_CREATE|syscall.O_NOFOLLOW, mode)
+			f, err := os.OpenFile(name, flags&^os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, mode)
+			if err != nil {
+				return nil, err
+			}
+			if opened, err := f.Stat(); err != nil || !b.sameJournal(opened) {
+				f.Close()
+				return nil, errBox
+			}
+			return f, nil
 		},
 	})
 	if err != nil {
@@ -147,9 +155,22 @@ func (b *outbox) groupTx(write bool, fn func(journal) error) error {
 	// write, still sync under the queue lock: a previous caller may have
 	// observed a failed sync after its records became visible.
 	if write && err == errReplayOnly {
-		return db.Sync()
+		err = db.Sync()
+	}
+	if err == nil {
+		// The path can change while an old descriptor is still writable.
+		// Keep the caller responsible for the input on an uncertain commit.
+		if current, statErr := os.Lstat(path); statErr != nil || !b.sameJournal(current) {
+			return errBox
+		}
 	}
 	return err
+}
+
+// A restored journal can have an identical binding and different receipts.
+// Switching files requires a fresh open and reconciliation by the operator.
+func (b *outbox) sameJournal(info os.FileInfo) bool {
+	return b.journalFile != nil && os.SameFile(info, b.journalFile) && info.Size() > 0 && privateInfo(info, false)
 }
 
 func (j journal) current(id string) (entry, error) {
