@@ -1,0 +1,871 @@
+"""Receipt safety while WAL replay is paused and a writer is replaced."""
+
+import io
+import json
+import os
+import signal
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase, skipUnless
+from unittest.mock import Mock, patch
+
+from inventory_core.postgres import DeliveryLock, Session
+from inventory_core.receiver import Unavailable, admin, handle, receive, stream_reviews
+from inventory_core.replication import validate
+from inventory_core.storage import InvalidStore, StoreFault
+from tests.cases import ident, review
+from tests.cluster import Lab, WaitSampler, temporary_cluster, wait_for
+from tests.test_receiver import MESSAGE, PARTNER, PIN, provision
+
+
+class StorageSamples(TestCase):
+    def test_reread_inconsistent_positions_once(self):
+        sample = WaitSampler(None)
+        counts = (3,) * len(sample.counters)
+        invalid = (*counts, 0, 0, -1, 0)
+        valid = (*counts, 0, 5, 0, 1)
+        db = Mock()
+        db.info.server_version = 180000
+        read = db.execute.return_value.fetchone
+        read.side_effect = (invalid, valid, invalid, invalid)
+        sample.read_io(db, 0, "alpha")
+        self.assertEqual(sample.storage[0]["samples"], 1)
+        self.assertEqual(sample.storage[0]["position_rechecks"], 1)
+        self.assertEqual(sample.storage[0]["send_peak_bytes"], 5)
+        with self.assertRaisesRegex(RuntimeError, "WAL positions"):
+            sample.read_io(db, 5, "alpha")
+        self.assertEqual(read.call_count, 4)
+        self.assertEqual(sample.storage[5]["samples"], 0)
+
+    def test_promotion_restarts_the_baseline_and_preserves_peaks(self):
+        sample = WaitSampler(None)
+        first = (10,) * len(sample.counters)
+        second = (13,) * len(sample.counters)
+        sample.record_io(0, "alpha", (*first, 0, 200, 0, 31))
+        sample.record_io(0, "alpha", (*second, 2, 1, 51, 0))
+        sample.record_io(0, "bravo", (*first, 0, None, None, None))
+        sample.record_io(5, "bravo", (*second, 0, 0, 0, 0))
+        for name in sample.counters:
+            self.assertEqual(sample.storage[0][name], 3)
+            self.assertEqual(sample.storage[5][name], 3)
+        self.assertEqual(sample.storage[0]["samples"], 3)
+        self.assertEqual(sample.storage[0]["autovacuum"], 2)
+        self.assertEqual(sample.storage[0]["send_behind"], 2)
+        self.assertEqual(sample.storage[0]["send_peak_bytes"], 200)
+        self.assertEqual(sample.storage[0]["flush_peak_bytes"], 51)
+        self.assertEqual(sample.storage[0]["replay_peak_bytes"], 31)
+        self.assertEqual(sample.storage[0]["missing_peer"], 1)
+        self.assertEqual(sample.storage[5]["replay_behind"], 0)
+
+    def test_reject_inconsistent_measurements(self):
+        sample = WaitSampler(None)
+        initial = (1,) * len(sample.counters)
+        sample.record_io(0, "alpha", (*initial, 0, 0, 0, 0))
+        with self.assertRaisesRegex(RuntimeError, "statistics reset"):
+            sample.record_io(0, "alpha", (0, *initial[1:], 0, 0, 0, 0))
+        with self.assertRaisesRegex(RuntimeError, "WAL positions"):
+            sample.record_io(5, "alpha", (*initial, 0, 0, -42, 0))
+
+
+class Bootstrap(TestCase):
+    def test_expired_initializer_stops_its_helpers(self):
+        with TemporaryDirectory() as parent:
+            root = Path(parent)
+            with (
+                patch("tests.cluster.subprocess.Popen") as spawn,
+                patch("tests.cluster.os.killpg") as stop,
+            ):
+                child = spawn.return_value.__enter__.return_value
+                child.wait.side_effect = subprocess.TimeoutExpired("initdb", 35)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    Lab.initialize([root / "initdb"], root, 35)
+                self.assertTrue(spawn.call_args.kwargs["start_new_session"])
+                stop.assert_called_once_with(child.pid, signal.SIGKILL)
+
+
+class Topology(TestCase):
+    def test_only_explicit_private_endpoints_and_private_keys(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        for name in ("ca.pem", "cert.pem", "key.pem"):
+            provision(root / name, {})
+        primary = dict(name="alpha", address="127.0.0.1", port=5432)
+        standby = dict(name="bravo", address="10.1.2.3", port=5432)
+        cfg = dict(
+            system_id="123",
+            primary=primary,
+            standby=standby,
+            database="reviews",
+            user="reviewer",
+            identity=str(root),
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(validate(cfg), cfg)
+            for override in [
+                {"standby": primary},
+                {"standby": standby | {"name": "alpha"}},
+                {"standby": standby | {"address": "127.0.0.1"}},
+                {"primary": primary | {"address": "example.org"}},
+                {"primary": primary | {"address": "8.8.8.8"}},
+                {"primary": primary | {"port": True}},
+                {"password": "forbidden"},
+                {"system_id": ""},
+                {"socket": str(root)},
+            ]:
+                with self.assertRaises(InvalidStore):
+                    validate(cfg | override)
+            with (
+                patch.dict(os.environ, PGSSLMODE="disable"),
+                self.assertRaises(InvalidStore),
+            ):
+                validate(cfg)
+            (root / "key.pem").chmod(0o640)
+            with self.assertRaises(InvalidStore):
+                validate(cfg)
+
+
+@skipUnless(os.environ.get("LAB_PG_BIN"), "requires disposable PostgreSQL binaries")
+class Streaming(TestCase):
+    def test_setup_reuses_one_session_and_never_replays_statements(self):
+        import psycopg
+
+        lab = Lab(Path(self.enterContext(TemporaryDirectory())))
+        with patch("psycopg.connect") as connect:
+            session = connect.return_value
+            connect.side_effect = [psycopg.errors.ConnectionTimeout(), session]
+            lab.configure_primary()
+            self.assertEqual(connect.call_count, 2)
+            for args in connect.call_args_list:
+                self.assertEqual(args.kwargs["dbname"], "template1")
+                self.assertEqual(args.kwargs["connect_timeout"], 2)
+            calls = session.__enter__.return_value.execute.call_args_list
+            self.assertEqual(
+                [call.args[0] for call in calls],
+                [
+                    "ALTER DATABASE postgres RENAME TO reviews",
+                    "CREATE ROLE bravo LOGIN REPLICATION",
+                    "CREATE ROLE charlie LOGIN REPLICATION",
+                    "CREATE ROLE reviewer LOGIN",
+                    "ALTER DATABASE reviews OWNER TO reviewer",
+                ],
+            )
+            session.__exit__.assert_called_once()
+
+        with patch("psycopg.connect") as connect:
+            execute = connect.return_value.__enter__.return_value.execute
+            execute.side_effect = [None, psycopg.errors.ConnectionTimeout()]
+            with self.assertRaises(psycopg.errors.ConnectionTimeout):
+                lab.configure_primary()
+            connect.assert_called_once()
+            self.assertEqual(execute.call_count, 2)
+
+        for error, attempts in (
+            (psycopg.OperationalError, 1),
+            (psycopg.errors.ConnectionTimeout, 2),
+        ):
+            with patch("psycopg.connect", side_effect=error()) as connect:
+                with self.assertRaises(error):
+                    lab.configure_primary()
+                self.assertEqual(connect.call_count, attempts)
+
+    def test_link_check_retries_only_connection_timeouts(self):
+        import psycopg
+
+        lab = Lab(Path(self.enterContext(TemporaryDirectory())))
+        with patch.object(
+            lab, "sql", side_effect=[psycopg.errors.ConnectionTimeout(), True]
+        ) as sql:
+            lab.wait_link("bravo", "charlie", False)
+            self.assertEqual(sql.call_count, 2)
+            self.assertEqual(lab.checks["link_timeouts"], 1)
+        with (
+            patch.object(lab, "sql", side_effect=psycopg.OperationalError()),
+            self.assertRaises(psycopg.OperationalError),
+        ):
+            lab.wait_link("bravo", "charlie", False)
+        with (
+            patch.object(lab, "sql", side_effect=psycopg.errors.ConnectionTimeout()),
+            patch("tests.cluster.time.monotonic", side_effect=[0, 16]),
+            self.assertRaises(TimeoutError),
+        ):
+            lab.wait_link("bravo", "charlie", False)
+
+    def test_convergence_keeps_the_original_replay_target(self):
+        import psycopg
+
+        lab = Lab(Path(self.enterContext(TemporaryDirectory())))
+        lab.active.update(["alpha", "bravo", "charlie"])
+        with patch.object(
+            lab,
+            "sql",
+            side_effect=["0/1B", psycopg.errors.ConnectionTimeout(), False, True, True],
+        ) as sql:
+            lab.converge()
+        calls = [call.args for call in sql.call_args_list]
+        self.assertEqual(
+            [row[0] for row in calls], ["alpha", "bravo", "bravo", "bravo", "charlie"]
+        )
+        self.assertTrue(all(row[2] == ("0/1B",) for row in calls[1:]))
+        self.assertEqual(lab.checks["link_timeouts"], 1)
+
+    def test_late_link_confirmation_misses_the_deadline(self):
+        with (
+            patch("tests.cluster.time.monotonic", side_effect=[0, 16]),
+            self.assertRaises(TimeoutError),
+        ):
+            wait_for(lambda: True)
+
+    def staging_area(self):
+        lab = Lab(Path(self.enterContext(TemporaryDirectory())))
+        if os.environ.get("LAB_STORAGE") == "bootstrap":
+            lab.redirect(self.enterContext(ExitStack()))
+        else:
+            scratch = lab.root / "scratch"
+            scratch.mkdir()
+            lab.storage["bootstrap"] = scratch
+        data = lab.volume("alpha") / "db"
+        data.parent.mkdir()
+        return lab, lab.storage["bootstrap"], data
+
+    def test_staged_primary_uses_one_deadline_and_keeps_data_local(self):
+        lab, scratch, data = self.staging_area()
+        run = lab.run
+        calls = []
+
+        def track(*args, deadline=None):
+            calls.append((Path(args[0]).name, deadline))
+            run(*args, deadline=deadline)
+
+        with patch.object(lab, "run", track):
+            lab.seed_primary(data)
+        self.assertTrue((data / "PG_VERSION").is_file())
+        self.assertTrue((data / "pg_wal").is_dir())
+        self.assertFalse((data / "pg_wal").is_symlink())
+        self.assertEqual(list(scratch.iterdir()), [])
+        deadlines = {deadline for _, deadline in calls}
+        self.assertEqual(len(deadlines), 1)
+        self.assertNotIn(None, deadlines)
+        self.assertEqual(calls[0][0], "initdb")
+        self.assertEqual([name for name, _ in calls[-2:]], ["initdb", "pg_checksums"])
+        with patch.object(lab, "run") as command:
+            with self.assertRaisesRegex(RuntimeError, "already exists"):
+                lab.seed_primary(data)
+            command.assert_not_called()
+
+    def test_staged_primary_fails_closed_before_start(self):
+        lab, scratch, data = self.staging_area()
+        run = lab.run
+
+        def corrupt(*args, **kwargs):
+            if Path(args[0]).name == "pg_checksums":
+                self.assertFalse(lab.active)
+                page = next(
+                    p
+                    for p in (data / "global").iterdir()
+                    if p.name.isdecimal() and p.stat().st_size >= 8192
+                )
+                with page.open("r+b") as file:
+                    file.seek(400)
+                    byte = file.read(1)
+                    file.seek(400)
+                    file.write(bytes([byte[0] ^ 1]))
+            run(*args, **kwargs)
+
+        with patch.object(lab, "run", corrupt), patch.object(lab, "ctl") as ctl:
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                lab.start("alpha")
+            self.assertEqual(Path(caught.exception.cmd[0]).name, "pg_checksums")
+            ctl.assert_not_called()
+        self.assertEqual(list(scratch.iterdir()), [])
+
+    def test_staging_rejects_a_shared_filesystem(self):
+        with TemporaryDirectory() as parent, ExitStack() as stack:
+            lab = Lab(Path(parent))
+            with (
+                patch.dict(
+                    os.environ, LAB_STORAGE="bootstrap", LAB_STORAGE_ROOT=parent
+                ),
+                self.assertRaisesRegex(ValueError, "separate filesystem"),
+            ):
+                lab.redirect(stack)
+            self.assertEqual(list(lab.root.iterdir()), [])
+
+    def test_staging_timeout_prevents_start(self):
+        lab, scratch, _ = self.staging_area()
+        with (
+            patch.object(
+                lab, "run", side_effect=subprocess.TimeoutExpired("initdb", 35)
+            ),
+            patch.object(lab, "ctl") as ctl,
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            lab.start("alpha")
+        ctl.assert_not_called()
+        self.assertEqual(list(scratch.iterdir()), [])
+
+    def test_late_primary_never_starts(self):
+        lab, _, data = self.staging_area()
+        data.mkdir()
+        with (
+            patch.object(lab, "seed_primary"),
+            patch.object(lab, "ctl") as ctl,
+            patch("tests.cluster.time.monotonic", side_effect=[0, 36]),
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            lab.start("alpha")
+        ctl.assert_not_called()
+
+    def test_partial_restore_stops_before_verification(self):
+        with TemporaryDirectory() as parent:
+            lab = Lab(Path(parent))
+            for node in ("bravo", "charlie"):
+                (lab.root / node).mkdir()
+            archive = lab.root / "seed"
+            archive.mkdir()
+            files = [{"Path": f"base/{oid}/123"} for oid in (1, 11)]
+            (archive / "backup_manifest").write_text(json.dumps({"Files": files}))
+            deadlines = {}
+
+            def interrupt(program, *args, **kwargs):
+                if Path(program).name == "pg_basebackup":
+                    return
+                self.assertEqual(Path(program).name, "tar")
+                deadlines[args[-1]] = kwargs["deadline"]
+                if args[-1] == "base/11":
+                    raise subprocess.TimeoutExpired("tar", 35)
+
+            with (
+                patch.object(lab, "run", interrupt),
+                self.assertRaises(subprocess.TimeoutExpired),
+            ):
+                lab.seed_followers()
+            self.assertEqual(set(deadlines), {"--exclude=base", "base/1", "base/11"})
+            self.assertEqual(len(set(deadlines.values())), 1)
+            self.assertFalse((lab.root / "charlie/db").exists())
+
+    def test_independent_replicas_reject_a_second_bootstrap(self):
+        with temporary_cluster() as lab:
+            self.assertGreater(lab.primary_ms, 0)
+            self.assertLessEqual(lab.primary_ms, 35_000)
+            for name in ("alpha", "bravo", "charlie"):
+                self.assertTrue(
+                    lab.sql(
+                        name,
+                        """SELECT count(*)=1 AND bool_and(datname='reviews'
+                        AND pg_get_userbyid(datdba)='reviewer')
+                        FROM pg_database WHERE NOT datistemplate""",
+                        database="reviews",
+                    )
+                )
+            # Both followers start at the same verified backup, but neither
+            # may share writable relation files with its sibling.
+            a, b = (lab.volume(n) / "db" for n in ("bravo", "charlie"))
+            self.assertEqual(
+                (a / "backup_manifest").read_bytes(),
+                (b / "backup_manifest").read_bytes(),
+            )
+            self.assertFalse(
+                (a / "global/pg_control").samefile(b / "global/pg_control")
+            )
+            with (
+                patch.object(lab, "run") as run,
+                self.assertRaisesRegex(RuntimeError, "replica directory"),
+            ):
+                lab.seed_followers()
+            run.assert_not_called()
+
+    def test_lost_address_reservation_blocks_promotion(self):
+        with temporary_cluster() as lab:
+            lab.fence()
+            lab.fenced.socket.close()
+            with self.assertRaisesRegex(RuntimeError, "lost old writer fence"):
+                lab.promote()
+            self.assertTrue(lab.sql("bravo", "SELECT pg_is_in_recovery()"))
+
+    def test_corrupt_copy_fails_before_either_follower_starts(self):
+        run = Lab.run
+        checked = []
+
+        def corrupt_copy(lab, program, *args, **kwargs):
+            if Path(program).name == "pg_verifybackup":
+                self.assertEqual(lab.active, {"alpha"})
+                data = Path(args[-1])
+                checked.append(data.parent.name)
+                if data.parent.name == "charlie":
+                    (data / "PG_VERSION").write_bytes(b"bad version")
+            return run(lab, program, *args, **kwargs)
+
+        with (
+            patch.object(Lab, "run", corrupt_copy),
+            self.assertRaises(subprocess.CalledProcessError) as caught,
+            temporary_cluster(),
+        ):
+            self.fail("started with a damaged replica")
+        self.assertEqual(Path(caught.exception.cmd[0]).name, "pg_verifybackup")
+        self.assertEqual(checked, ["bravo", "charlie"])
+
+    def reviewer(self, lab):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        (root / "partners").mkdir(mode=0o700)
+        (root / "registers").mkdir(mode=0o700)
+        (root / "registers" / PARTNER).mkdir(mode=0o700)
+        key = root / "claims.key"
+        key.write_text("ae" * 32)
+        key.chmod(0o600)
+        case, reg = review()
+        body = json.dumps(case).encode()
+        provision(
+            root / "partners" / (PIN + ".json"),
+            dict(
+                partner=PARTNER,
+                **{k: case["scope"][k] for k in ("ledger", "site", "item", "unit")},
+            ),
+        )
+        provision(root / "registers" / PARTNER / (MESSAGE + ".json"), reg)
+        path = root / "postgres.json"
+        cfg = lab.config()
+        provision(path, cfg)
+        admin(root, "init")
+
+        return root, body, reg, path, cfg
+
+    def test_group_retries_and_verifies_every_replica_receipt(self):
+        with temporary_cluster() as lab:
+            root, body, reg, _, cfg = self.reviewer(lab)
+            messages = [MESSAGE, ident(901)]
+            invalid = f"{PIN} {MESSAGE}\n?".encode()
+            source = (
+                bytearray([len(messages) + 1])
+                + len(invalid).to_bytes(4, "big")
+                + invalid
+            )
+            for message in messages:
+                provision(root / "registers" / PARTNER / (message + ".json"), reg)
+                frame = f"{PIN} {message}\n".encode() + body
+                source += len(frame).to_bytes(4, "big") + frame
+            with closing(Session(cfg)) as worker:
+                inserts = 0
+                execute = worker.execute
+
+                def conflict(sql, args=()):
+                    nonlocal inserts
+                    result = execute(sql, args)
+                    if "INSERT INTO deliveries" in sql:
+                        inserts += 1
+                        if inserts == 2:
+                            worker.conn.execute(
+                                "DO $$ BEGIN RAISE EXCEPTION 'retry' USING ERRCODE = '40001'; END $$"
+                            )
+                    return result
+
+                def deliver():
+                    out = io.BytesIO()
+                    self.assertEqual(
+                        stream_reviews(
+                            root, io.BytesIO(source), out, session=worker, grouped=True
+                        ),
+                        0,
+                    )
+                    rows = [json.loads(line) for line in out.getvalue().splitlines()]
+                    if source[0] == 3:
+                        self.assertEqual(rows.pop(0), {"sequence": 1, "status": 422})
+                    return rows
+
+                confirm = worker.confirm
+                with (
+                    patch.object(worker, "execute", conflict),
+                    patch.object(worker, "confirm", wraps=confirm) as checks,
+                ):
+                    rows = deliver()
+                self.assertEqual(inserts, 4)
+                self.assertEqual(checks.call_count, 2)
+                self.assertEqual([r["status"] for r in rows], [201, 201])
+                self.assertEqual(sum(r.get("retries", 0) for r in rows), 1)
+                self.assertEqual(lab.compare(), 2)
+                replay = deliver()
+                self.assertEqual([r["status"] for r in replay], [200, 200])
+                self.assertEqual(
+                    [r["receipt"] for r in rows], [r["receipt"] for r in replay]
+                )
+                with patch.object(
+                    worker, "confirm", side_effect=StoreFault("replica_mismatch")
+                ):
+                    self.assertEqual([r["status"] for r in deliver()], [503, 503])
+
+                # Failure while checking a committed group invalidates both
+                # connections. The next receipt must not use the closed pair.
+                source = bytearray([2])
+                for message in (ident(902), ident(903)):
+                    provision(root / "registers" / PARTNER / (message + ".json"), reg)
+                    frame = f"{PIN} {message}\n".encode() + body
+                    source += len(frame).to_bytes(4, "big") + frame
+                with patch.object(
+                    worker.pair, "confirm", side_effect=StoreFault("replica_mismatch")
+                ) as checks:
+                    refused = deliver()
+                    self.assertEqual(checks.call_count, 1)
+                self.assertEqual([r["status"] for r in refused], [503, 503])
+                self.assertTrue(all("receipt" not in r for r in refused))
+                self.assertEqual([r["status"] for r in deliver()], [200, 200])
+                self.assertEqual(lab.compare(), 4)
+
+    def test_serialization_backoff_is_per_worker_and_keeps_receipt_reads_open(self):
+        with temporary_cluster() as lab:
+            root, body, reg, _, cfg = self.reviewer(lab)
+            with closing(Session(cfg)) as worker, closing(Session(cfg)) as peer:
+                worker.warm = peer.warm = True
+                original = worker.execute
+                attempts = []
+
+                def interrupt(sql, args=()):
+                    result = original(sql, args)
+                    if "INSERT INTO deliveries" in sql:
+                        lock = worker.conn.execute(
+                            "SELECT mode FROM pg_locks WHERE relation='inventory.deliveries'::regclass AND pid=pg_backend_pid() AND mode='ShareUpdateExclusiveLock'"
+                        ).fetchone()
+                        attempts.append(lock is not None)
+                        if len(attempts) == 1:
+                            # Raise a driver error inside the real transaction.
+                            # It must roll back without replacing this connection.
+                            worker.conn.execute(
+                                "DO $$ BEGIN RAISE EXCEPTION 'retry' USING ERRCODE = '40001'; END $$"
+                            )
+                    return result
+
+                def send(message):
+                    return receive(root, PIN, message, body, session=worker)
+
+                with (
+                    patch.object(worker, "execute", interrupt),
+                    patch("inventory_core.postgres.time") as clock,
+                ):
+                    clock.monotonic.return_value = 100
+                    receipt = send(MESSAGE)
+                    self.assertEqual(attempts, [False, True])
+                    self.assertTrue(worker.order_writes())
+                    self.assertFalse(peer.order_writes())
+                    self.assertTrue(102 <= worker.order_until <= 104)
+                    with peer.transaction(
+                        True, delivery=True, lock=DeliveryLock.ORDERED
+                    ):
+                        self.assertEqual(send(MESSAGE), receipt | {"status": 200})
+                    for i, when in enumerate((101, 105)):
+                        clock.monotonic.return_value = when
+                        msg = ident(701 + i)
+                        provision(root / "registers" / PARTNER / (msg + ".json"), reg)
+                        self.assertEqual(send(msg)["status"], 201)
+                    self.assertEqual(attempts, [False, True, True, False])
+                    worker.note_serialization()
+                    worker.close()
+                    self.assertEqual(worker.order_until, 0)
+            self.assertEqual(lab.compare(), 3)
+
+    def test_loss_of_external_controller_prevents_promotion(self):
+        with temporary_cluster(partitions=True) as lab:
+            self.assertNotEqual(lab.controller.process.pid, os.getpid())
+            with self.assertRaisesRegex(RuntimeError, "not isolated"):
+                lab.fence()
+            for bad in (
+                replace(lab.target, generation=()),
+                replace(lab.target, system_id="0"),
+                replace(lab.target, volume=(0, 0)),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "changed"):
+                    bad.stop()
+            lab.isolate()
+            lab.fence()
+            # Queue a real response to an earlier request. It has the
+            # right controller and restart count but a stale nonce.
+            lab.controller.pipe.send_bytes(b"V" + bytes(16))
+            with self.assertRaisesRegex(RuntimeError, "invalid fence evidence"):
+                lab.promote()
+            self.assertTrue(lab.sql("bravo", "SELECT pg_is_in_recovery()"))
+            self.assertTrue(lab.controller.pipe.poll(3))
+            lab.controller.pipe.recv_bytes(21)
+            lab.controller.process.kill()
+            lab.controller.process.join(3)
+            with self.assertRaisesRegex(RuntimeError, "lost fence controller"):
+                lab.promote()
+            self.assertTrue(lab.sql("bravo", "SELECT pg_is_in_recovery()"))
+            self.assertTrue((lab.volume("alpha") / "db").is_file())
+            self.assertEqual(
+                (lab.volume("alpha") / "retired").stat().st_mode & 0o777, 0
+            )
+
+    def test_delivery_locks_during_a_replication_wait(self):
+        with ThreadPoolExecutor(1) as pool, temporary_cluster(partitions=True) as lab:
+            *_, cfg = self.reviewer(lab)
+
+            def hold_commit(mode):
+                with (
+                    closing(Session(cfg)) as writer,
+                    writer.transaction(True, delivery=True, lock=mode),
+                ):
+                    # Generate WAL without changing the expected key.
+                    writer.execute("UPDATE identity SET check_key=check_key")
+
+            def try_lock(mode):
+                with closing(Session(cfg)) as peer:
+                    peer.connect().execute("SET lock_timeout='100ms'")
+                    with peer.transaction(True, delivery=True, lock=mode):
+                        self.assertEqual(peer.execute("SELECT 1").fetchone(), (1,))
+
+            for held in (DeliveryLock.ORDERED, DeliveryLock.FINAL):
+                lab.cut("ack")
+                pending = pool.submit(hold_commit, held)
+                try:
+                    self.assertTrue(lab.link.held.wait(4))
+                    wait_for(
+                        lambda: lab.sql(
+                            "alpha",
+                            "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE wait_event='SyncRep' AND usename='reviewer')",
+                        ),
+                        4,
+                    )
+                    self.assertFalse(pending.done())
+                    if held == DeliveryLock.ORDERED:
+                        try_lock(DeliveryLock.CONCURRENT)
+                    blocked = (
+                        DeliveryLock.ORDERED
+                        if held == DeliveryLock.ORDERED
+                        else DeliveryLock.CONCURRENT
+                    )
+                    with self.assertRaises(StoreFault) as caught:
+                        try_lock(blocked)
+                    self.assertEqual(caught.exception.cause, "delivery_lock_timeout")
+                    with (
+                        closing(Session(cfg)) as reader,
+                        reader.transaction(False, delivery=True),
+                    ):
+                        self.assertEqual(
+                            reader.execute(
+                                "SELECT count(*) FROM deliveries"
+                            ).fetchone(),
+                            (0,),
+                        )
+                finally:
+                    lab.heal()
+                pending.result(5)
+                try_lock(DeliveryLock.CONCURRENT)
+            self.assertEqual(lab.compare(), 0)
+
+    def test_partitioned_receipts_and_unacknowledged_replay(self):
+        with ThreadPoolExecutor(1) as pool, temporary_cluster(partitions=True) as lab:
+            root, body, reg, path, _ = self.reviewer(lab)
+
+            def rows(node):
+                return lab.sql(
+                    node,
+                    "SELECT count(*) FROM inventory.deliveries",
+                    database="reviews",
+                )
+
+            def send(message):
+                return handle(root, io.BytesIO(f"{PIN} {message}\n".encode() + body))
+
+            def blocked(message, direction):
+                lab.cut(direction)
+                future = pool.submit(send, message)
+                self.assertTrue(lab.link.held.wait(4))
+                wait_for(
+                    lambda: lab.sql(
+                        "alpha",
+                        "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE wait_event='SyncRep' AND usename='reviewer')",
+                    ),
+                    4,
+                )
+                self.assertFalse(future.done())
+                return future
+
+            lab.converge()
+            # Only the writer sees the first commit. In the reverse cut
+            # both copies are visible but the writer is still waiting.
+            for index, direction in enumerate(("wal", "ack"), 1):
+                message = ident(index + 100)
+                provision(root / "registers" / PARTNER / (message + ".json"), reg)
+                future = blocked(message, direction)
+                try:
+                    if direction == "ack":
+                        wait_for(lambda n=index: rows("bravo") == n, 3)
+                    self.assertEqual(rows("bravo"), index - int(direction == "wal"))
+                    self.assertFalse(future.done())
+                finally:
+                    lab.heal()
+                result = future.result(5)
+                self.assertEqual(result["status"], 201)
+                self.assertEqual(send(message), result | {"status": 200})
+
+            # Lose the writer with a committed but unreplicated delivery.
+            # No receipt can escape. The untouched key must still work later.
+            future = blocked(MESSAGE, "wal")
+            lab.isolate()
+            self.assertEqual(future.result(5), {"status": 503})
+            self.assertEqual(send(MESSAGE), {"status": 503})
+            self.assertEqual(rows("bravo"), 2)
+            lab.fence()
+            lab.promote()
+            self.assertEqual(lab.fenced.restarts, 4)
+            provision(path, lab.config())
+            self.assertEqual(send(message), result | {"status": 200})
+            result = send(MESSAGE)
+            self.assertEqual(result["status"], 201)
+            self.assertEqual(send(MESSAGE), result | {"status": 200})
+            self.assertEqual(lab.compare(), 3)
+
+    def test_cancel_wait_then_fail_over(self):
+        lab = self.enterContext(temporary_cluster())
+        lab.monitor.start()
+        root, body, reg, path, cfg = self.reviewer(lab)
+
+        def send(payload=body):
+            return handle(root, io.BytesIO(f"{PIN} {MESSAGE}\n".encode() + payload))
+
+        for override in (
+            {"system_id": "1"},
+            {"primary": cfg["primary"] | {"name": "wrong"}},
+            {"primary": cfg["standby"], "standby": cfg["primary"]},
+        ):
+            provision(path, cfg | override)
+            self.assertEqual(send(), {"status": 503})
+        provision(path, cfg)
+        self.assertEqual(lab.compare(), 0)
+        with self.assertRaises(RuntimeError):
+            lab.promote()
+
+        # Pause replay after the row is staged and before COMMIT. Canceling
+        # the replication wait can leave a locally visible commit.
+        with closing(Session(cfg)) as session, ThreadPoolExecutor(1) as pool:
+            execute = session.execute
+
+            def intercept(sql, args=()):
+                result = execute(sql, args)
+                if "INSERT INTO deliveries" in sql:
+                    lab.pause()
+                return result
+
+            with patch.object(session, "execute", intercept):
+                future = pool.submit(receive, root, PIN, MESSAGE, body, session=session)
+                try:
+                    wait_for(
+                        lambda: lab.sql(
+                            "alpha",
+                            "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE wait_event='SyncRep' AND usename='reviewer')",
+                        )
+                    )
+                    self.assertEqual(send(), {"status": 503})
+                    self.assertTrue(
+                        lab.sql(
+                            "alpha",
+                            "SELECT pg_cancel_backend(%s)",
+                            (session.conn.info.backend_pid,),
+                        )
+                    )
+                    with self.assertRaises(InvalidStore):
+                        future.result(5)
+                    self.assertEqual(
+                        lab.sql(
+                            "alpha",
+                            "SELECT count(*) FROM inventory.deliveries",
+                            database="reviews",
+                        ),
+                        1,
+                    )
+                    self.assertEqual(
+                        lab.sql(
+                            "bravo",
+                            "SELECT count(*) FROM inventory.deliveries",
+                            database="reviews",
+                        ),
+                        0,
+                    )
+                    for payload in (body, body + b" "):
+                        self.assertEqual(send(payload), {"status": 503})
+                finally:
+                    lab.resume()
+        replay = send()
+        self.assertEqual(replay["status"], 200)
+        self.assertEqual(lab.compare(), 1)
+        self.assertEqual(send(body + b" "), {"status": 409})
+        with closing(Session(cfg)) as active:
+            self.assertEqual(receive(root, PIN, MESSAGE, body, session=active), replay)
+            self.assertTrue(
+                lab.sql(
+                    "bravo",
+                    "SELECT pg_terminate_backend(%s,3000)",
+                    (active.pair.replica.info.backend_pid,),
+                )
+            )
+            with self.assertRaises(InvalidStore):
+                receive(root, PIN, MESSAGE, body, session=active)
+            self.assertEqual(receive(root, PIN, MESSAGE, body, session=active), replay)
+            active.conn.execute("SET synchronous_commit=local")
+            with self.assertRaises(InvalidStore):
+                receive(root, PIN, MESSAGE, body, session=active)
+            self.assertEqual(receive(root, PIN, MESSAGE, body, session=active), replay)
+            lab.fence()
+            self.assertEqual(lab.fenced.restarts, 2)
+            self.assertEqual(send(), {"status": 503})
+            # Loss of either half of the fence prevents promotion.
+            lab.fenced.data.write_bytes(b"wrong cluster")
+            with self.assertRaises(RuntimeError):
+                lab.promote()
+            lab.fenced.data.write_bytes(lab.fenced.marker)
+            lab.fenced.detached.chmod(0o700)
+            with self.assertRaises(RuntimeError):
+                lab.promote()
+            lab.fenced.detached.chmod(0)
+            self.assertTrue(lab.sql("bravo", "SELECT pg_is_in_recovery()"))
+            lab.promote()
+            self.assertEqual(lab.fenced.restarts, 4)
+            self.assertEqual(send(), {"status": 503})
+            provision(path, lab.config())
+            with self.assertRaises(Unavailable):
+                receive(root, PIN, MESSAGE, body, session=active)
+        self.assertEqual(send(), replay)
+        self.assertEqual(lab.compare(), 1)
+
+        # Lose the required standby after promotion. Both an old receipt and
+        # a valid new delivery must wait for the original follower to recover.
+        other = ident(100)
+        provision(root / "registers" / PARTNER / (other + ".json"), reg)
+        frame = f"{PIN} {other}\n".encode() + body
+        lab.ctl("charlie", "stop", "-m", "immediate")
+        self.assertEqual(send(), {"status": 503})
+        self.assertEqual(handle(root, io.BytesIO(frame)), {"status": 503})
+        self.assertEqual(
+            lab.sql(
+                "bravo", "SELECT count(*) FROM inventory.deliveries", database="reviews"
+            ),
+            1,
+        )
+        lab.ctl("charlie", "-l", lab.root / "charlie" / "server.log", "start")
+        wait_for(lambda: lab.linked("bravo", "charlie", True))
+        lab.converge()
+        self.assertEqual(send(), replay)
+        self.assertEqual(handle(root, io.BytesIO(frame))["status"], 201)
+        self.assertEqual(lab.compare(), 2)
+        windows = lab.monitor.finish()
+        for start, row in windows.items():
+            if row["samples"]:
+                self.assertEqual(row["samples"], lab.monitor.storage[start]["samples"])
+        self.assertTrue(any(row["samples"] for row in windows.values()))
+        self.assertTrue(
+            all(
+                set(row)
+                <= {
+                    "samples",
+                    "running",
+                    "replica",
+                    "wal_io",
+                    "wal_lock",
+                    "lock",
+                    "other_io",
+                    "other",
+                    "unavailable",
+                }
+                for row in windows.values()
+            )
+        )
