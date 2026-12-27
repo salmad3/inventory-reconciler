@@ -272,10 +272,18 @@ func (b *outbox) groupGet(id string, retry bool) (entry, error) {
 }
 
 func (b *outbox) finishGroup(results []outcome) error {
+	_, err := b.commitOutcomes(results)
+	return err
+}
+
+// Read the remaining work in the same transaction that frees capacity.
+// It is a hint to rescan, never permission to send an unchecked entry.
+func (b *outbox) commitOutcomes(results []outcome) (bool, error) {
 	if len(results) == 0 || len(results) > groupSize {
-		return errBox
+		return false, errBox
 	}
-	return b.groupTx(true, func(j journal) error {
+	var more bool
+	err := b.groupTx(true, func(j journal) error {
 		for _, r := range results {
 			e, err := j.current(r.before.ID)
 			if err != nil {
@@ -288,8 +296,11 @@ func (b *outbox) finishGroup(results []outcome) error {
 				return err
 			}
 		}
+		key, _ := j.pending.Cursor().First()
+		more = key != nil
 		return nil
 	})
+	return more && err == nil, err
 }
 
 func (b *outbox) pendingIDs() ([]string, error) {

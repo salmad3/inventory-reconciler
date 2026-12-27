@@ -17,10 +17,11 @@ import (
 )
 
 type progress struct {
-	Sent    int   `json:"confirmed_this_pass"`
-	Pending int   `json:"pending"`
-	Held    int   `json:"held"`
-	Oldest  int64 `json:"oldest_pending_unix_ms,omitempty"`
+	refilled bool
+	Sent     int   `json:"confirmed_this_pass"`
+	Pending  int   `json:"pending"`
+	Held     int   `json:"held"`
+	Oldest   int64 `json:"oldest_pending_unix_ms,omitempty"`
 }
 
 func (p *progress) pending(e entry) {
@@ -192,7 +193,9 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 		if !d.box.grouped {
 			return d.box.finish(batch[0].before, batch[0].result)
 		}
-		return d.box.finishGroup(batch)
+		more, err := d.box.commitOutcomes(batch)
+		p.refilled = watch && more
+		return err
 	}
 	var refused refusedBatch
 	var recovery pendingView
@@ -314,7 +317,8 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 
 // An empty scan just after a successful burst is common. Keep polling at
 // the active interval for one second before returning to the idle cadence.
-// A full batch may already have a successor, but never spin on held work.
+// A concurrent producer can refill even a short batch before the final
+// receipt commits. Only rescan immediately after progress without refusals.
 type scanClock struct {
 	activeUntil time.Time
 }
@@ -326,7 +330,7 @@ func (clock *scanClock) delay(now time.Time, grouped bool, p progress) time.Dura
 	}
 	if p.Sent > 0 {
 		clock.activeUntil = now.Add(time.Second)
-		if p.Sent >= groupSize {
+		if p.refilled || p.Sent >= groupSize {
 			return 0
 		}
 	}

@@ -404,3 +404,47 @@ func TestHandshakeCloseOnFullListener(t *testing.T) {
 		t.Fatal("missing close during handshake", result)
 	}
 }
+
+func TestWatchSeesRefillsBeforeSleeping(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := groupedBox(t, "refill")
+		push := func(n int) {
+			_, err := b.enqueue(uuid(n), []byte("data"))
+			check(t, err)
+		}
+		push(1)
+		d := consumer{box: b, target: "https://receiver.invalid" + path, interval: 25 * time.Millisecond}
+		var calls []time.Time
+		d.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+			calls = append(calls, time.Now())
+			id := req.Header.Get("Idempotency-Key")
+			if id != uuid(len(calls)) {
+				t.Fatal("reordered or repeated delivery", id)
+			}
+			if len(calls) < 5 {
+				push(len(calls) + 1)
+			}
+			raw, err := json.Marshal(acknowledgment{id, fingerprint([]byte("ack"))})
+			check(t, err)
+			return reply(201, string(raw)), nil
+		})
+		var clock scanClock
+		for i := 1; i <= 5; i++ {
+			p, err := d.pass(t.Context(), true)
+			check(t, err)
+			if p.Sent != 1 || p.Pending != 0 || p.Held != 0 {
+				t.Fatal(p)
+			}
+			pause := clock.delay(time.Now(), true, p)
+			if i == 5 && pause != 40*time.Millisecond {
+				t.Fatal("idle poll", pause)
+			}
+			time.Sleep(pause)
+		}
+		for i := 1; i < len(calls); i++ {
+			if delta := calls[i].Sub(calls[i-1]); delta != d.interval {
+				t.Fatalf("refilled queue waited %s, pace %s", delta, d.interval)
+			}
+		}
+	})
+}
