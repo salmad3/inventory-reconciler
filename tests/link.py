@@ -18,6 +18,7 @@ class WriterLink:
         self.condition = threading.Condition()
         self.connections = {}
         self.blocked = None
+        self.remaining = 0
         self.held = threading.Event()
         self.isolated = False
         self.closed = False
@@ -36,8 +37,11 @@ class WriterLink:
             while chunk := source.recv(64 << 10):
                 with self.condition:
                     if key == self.blocked:
-                        self.held.set()
-                        self.condition.wait_for(lambda: key != self.blocked)
+                        if self.remaining:
+                            self.remaining = max(0, self.remaining - len(chunk))
+                        else:
+                            self.held.set()
+                            self.condition.wait_for(lambda: key != self.blocked)
                     if self.isolated:
                         return
                 target.sendall(chunk)
@@ -86,7 +90,7 @@ class WriterLink:
                         daemon=True,
                     ).start()
 
-    def pause(self, port, direction):
+    def pause(self, port, direction, *, after=0):
         with self.condition:
             if (
                 not self.thread.is_alive()
@@ -94,9 +98,11 @@ class WriterLink:
                 or self.blocked
                 or port not in self.connections
                 or direction not in ("wal", "ack")
+                or after < 0
             ):
                 raise RuntimeError("no live replication stream to partition")
             self.held.clear()
+            self.remaining = after
             self.blocked = port, direction
 
     def resume(self, port):

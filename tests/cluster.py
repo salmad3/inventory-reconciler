@@ -760,32 +760,47 @@ log_parameter_max_length_on_error = 0
             self.checks["external_fence"] += 1
 
     def wait_candidate(self):
-        # A disconnected stream can leave a gap. Report the last observation
-        # without spending another connection timeout after the deadline.
-        first = gap = state = None
+        # Use one local autocommit session for fresh snapshots. Opening it
+        # and retrying any handshake timeout share the original deadline.
+        db = first = gap = state = connected = previous = None
+        moved = False
         samples = 0
 
         def replayed():
-            nonlocal first, gap, state, samples
-            gap, state = self.sql(
-                "bravo",
-                """SELECT json_build_array(
-                    (pg_last_wal_receive_lsn() - pg_last_wal_replay_lsn())::bigint,
-                    CASE WHEN pg_is_in_recovery() THEN pg_get_wal_replay_pause_state() END
-                )""",
-            )
+            nonlocal db, first, gap, state, connected, previous, moved, samples
+            if db is None:
+                db = stack.enter_context(self.connect("bravo", "reviews"))
+            identity, gap, state, connected, position = db.execute(
+                """WITH candidate AS MATERIALIZED (
+                       SELECT pg_last_wal_replay_lsn() AS replay
+                   )
+                   SELECT system_identifier::text = %s
+                          AND current_setting('cluster_name')='bravo'
+                          AND pg_is_in_recovery(),
+                          (pg_last_wal_receive_lsn() - replay)::bigint,
+                          CASE WHEN pg_is_in_recovery() THEN pg_get_wal_replay_pause_state() END,
+                          EXISTS (SELECT FROM pg_stat_wal_receiver), replay::text
+                   FROM candidate, pg_control_system()""",
+                (self.system_id,),
+            ).fetchone()
+            if identity is not True:
+                raise RuntimeError("unexpected promotion candidate")
             if samples == 0:
                 first = gap
+            if previous is not None and position is not None and position != previous:
+                moved = True
+            previous = position
             samples += 1
-            return gap == 0 and state == "not paused"
+            return gap == 0 and state == "not paused" and connected is False
 
-        try:
-            self.wait_replication(replayed)
-        except TimeoutError as exc:
-            raise TimeoutError(
-                f"candidate replay unverified samples={samples} first_gap_bytes={first} "
-                f"last_gap_bytes={gap} state={state}"
-            ) from exc
+        with ExitStack() as stack:
+            try:
+                self.wait_replication(replayed)
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f"candidate replay unverified samples={samples} first_gap_bytes={first} "
+                    f"last_gap_bytes={gap} state={state} connected={connected} replay_moved={moved}"
+                ) from exc
 
     def promote(self):
         if (
