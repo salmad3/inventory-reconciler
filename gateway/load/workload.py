@@ -111,6 +111,9 @@ def verify(root, peers, source):
         db = postgres(root).connect()
         db.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
     else:
+        # A killed writer may leave a hot rollback journal. Use the same
+        # recovery check as startup before opening the independent reader.
+        ensure(admin(root, "check") == {"status": 200})
         db = sqlite3.connect((root / "index.db").as_uri() + "?mode=ro", uri=True)
         ensure(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)])
     ledger = {

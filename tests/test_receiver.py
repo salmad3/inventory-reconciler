@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -208,10 +209,9 @@ class Receiver(TestCase):
             self.send(self.data)
         self.assertEqual(self.count(), (0, 0))
 
-    def test_recover_an_interrupted_writer_before_lookup_and_preflight(self):
+    def interrupt_writer(self):
         # Force dirty pages to disk without committing. A read-only connection
         # would otherwise hit SQLITE_READONLY_ROLLBACK on the next request.
-        first = self.send(self.data)
         program = """import os,sqlite3,sys
 db=sqlite3.connect(sys.argv[1])
 db.execute("PRAGMA cache_size=2")
@@ -222,14 +222,43 @@ for i in range(2000):
                (str(i)*24,str(i),"row","revision"))
 os._exit(10)
 """
+        child = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", program, str(self.db)],
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(child.returncode, 10)
+        self.assertTrue(self.db.with_name("index.db-journal").exists())
+
+    def test_load_audit_recovers_before_reading_receipts(self):
+        from gateway.load.workload import generate, uid, verify
+
+        source = self.root / "input"
+        source.mkdir(mode=0o700)
+        generate(self.root, 1, 1, source)
+        raw = (source / "messages").read_bytes().rstrip(b"\n")
+        scope = json.loads(raw)["scope"]
+        provision(
+            self.rule,
+            {
+                "partner": uid(1000),
+                **{k: scope[k] for k in ("ledger", "site", "item", "unit")},
+            },
+        )
+        reply = receive(self.root, PIN, uid(1), raw)
+        self.assertEqual(reply["status"], 201)
+        provision(source / "answers", [reply["receipt"]])
+        self.interrupt_writer()
+        result = io.StringIO()
+        with redirect_stdout(result):
+            verify(self.root, 1, source)
+        self.assertEqual(json.loads(result.getvalue())["acknowledged"], 1)
+        self.assertEqual(self.count(), (1, 1))
+
+    def test_recover_an_interrupted_writer_before_lookup_and_preflight(self):
+        first = self.send(self.data)
         for restart in (False, True):
-            child = subprocess.run(
-                [sys.executable, "-I", "-B", "-c", program, str(self.db)],
-                timeout=10,
-                check=False,
-            )
-            self.assertEqual(child.returncode, 10)
-            self.assertTrue(self.db.with_name("index.db-journal").exists())
+            self.interrupt_writer()
             if restart:
                 self.assertEqual(admin(self.root, "check"), {"status": 200})
             self.assertEqual(self.send(self.data), first | {"status": 200})
