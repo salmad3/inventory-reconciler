@@ -76,7 +76,7 @@ Each row below pairs simultaneous outbox runs with one second for admission and 
 
 The last row used the [stricter reply loss check](README.md#durable-delivery-under-the-same-faults). The concurrent WAL run reached 13.96 seconds. The default rollback sender observed three HTTP 503s and the sender using journal reuse observed six. Both retried successfully.
 
-In the first row, the peak waiting at the source fell from 928 to 629 with journal reuse. In the run with a p99 of 51.45 seconds, the slowest 12 reviews spent an average of 44.14 seconds waiting for dispatch, 3.34 seconds entering the queue, 4.12 seconds waiting for the final attempt and 0.39 seconds on that attempt.
+In the first row, the peak waiting at the source fell from 928 to 629 with journal reuse. At 51.45 seconds p99, the slowest 12 reviews waited an average of 44.14 seconds for dispatch. They averaged another 3.34 seconds entering the queue, 4.12 seconds waiting for the final attempt and 0.39 seconds on that attempt.
 
 ### SQLite storage
 
@@ -110,14 +110,15 @@ The second trial also ran two replicated workloads. Replay recovered five existi
 
 The [cutover drill](README.md#read-the-timing-report) stops the old writer and verifies every confirmed receipt on the promotion candidate before resuming delivery. Compare `confirmed_before_promotion` with `rows_before_promotion`. A committed review can reach the standby even if its reply never reaches the sender. A missing confirmed receipt fails the drill immediately.
 
-Two five-minute runs used a nine-second storage wait, 100 ms for admission and 5 ms to fill a commit group. Each standby held every confirmed receipt at promotion. In both runs the fence blocked four attempts to restart the former writer and all 14,400 receipts matched the replica after recovery.
+Each five-minute run allowed nine seconds for storage recovery, 100 ms for admission and 5 ms to fill a commit group. Each standby held every confirmed receipt at promotion. In every run the fence blocked four attempts to restart the former writer and all 14,400 receipts matched the replica after recovery. The HTTP columns count responses the senders observed.
 
 | Run | Confirmed at promotion | Receipt p99 | HTTP 429 | HTTP 503 |
 | --- | ---: | ---: | ---: | ---: |
 | Earlier | 4,973 | 11.48 s | 119 | 2 |
 | During the journal comparison | 4,972 | 7.49 s | 81 | 4 |
+| During the direct submission trials | 4,973 | 23.48 s | 304 | 2 |
 
-Both runs used PostgreSQL. The SQLite journal setting affected a separate workload on the same host.
+The runs used PostgreSQL. In the last run, the gateways logged four 503s. The senders saw two. Count unique receipts when checking delivery, since a client can disconnect before the response arrives. Of the slowest 144 reviews, 132 spent most of their time waiting for durable enqueue.
 
 ## Reproduction
 
