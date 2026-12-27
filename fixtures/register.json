@@ -1,0 +1,15 @@
+{
+  "scope": {
+    "ledger": "warehouse",
+    "site": "north",
+    "item": "filter-12",
+    "unit": "box",
+    "start": "2026-04-10T08:00:00Z",
+    "end": "2026-04-10T16:00:00Z"
+  },
+  "opening": "48",
+  "expected": [
+    {"line": "in-71", "event": "scan-11", "delta": "12"},
+    {"line": "out-83", "event": "scan-19", "delta": "-7"}
+  ]
+}
