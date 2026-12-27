@@ -91,6 +91,7 @@ type service struct {
 	cmd          *exec.Cmd
 	lock         *exec.Cmd
 	lockOutput   bytes.Buffer
+	lockFailed   bool
 	newPin       string
 	lab          *failoverLab
 	responses    handlerLog
@@ -174,7 +175,10 @@ func (d *service) stop(t *testing.T, kill bool) {
 	check(t, cmd.Wait())
 }
 
-func writerTiming(raw string) (int64, int64, error) {
+func writerTiming(raw string, exit error) (int64, int64, error) {
+	if exit != nil {
+		return 0, 0, exit
+	}
 	var wait, held int64
 	if _, err := fmt.Sscan(raw, &wait, &held); err != nil || len(strings.Fields(raw)) != 2 || wait < 0 || held < 5_000_000 {
 		return 0, 0, fmt.Errorf("missing or incomplete writer lock")
@@ -187,13 +191,16 @@ func (d *service) joinLock(t *testing.T) {
 	if d.lock == nil {
 		return
 	}
-	err := d.lock.Wait()
+	exit := d.lock.Wait()
 	d.lock = nil
+	wait, held, err := writerTiming(d.lockOutput.String(), exit)
 	if err != nil {
-		t.Fatalf("writer lock injection failed: %v", err)
+		// The fault comparison is invalid. Still drain the queues and
+		// reconcile every receipt, including any lost before the lock.
+		d.lockFailed = true
+		t.Errorf("writer lock injection failed: %v", err)
+		return
 	}
-	wait, held, err := writerTiming(d.lockOutput.String())
-	check(t, err)
 	t.Logf("writer lock acquisition %d us, held through release %d us", wait, held)
 }
 
@@ -605,6 +612,9 @@ func TestGatewayLoad(t *testing.T) {
 		"go": runtime.Version(), "peers": participants, "wall_s": math.Round(elapsed.Seconds()*100) / 100,
 		"submit_window": window, "max_outstanding": maxActive, "bytes": totalBytes, "checks": evidence,
 		"stages": summaries, "total": summarize(samples)}
+	if d.lockFailed {
+		report["writer_lock_failed"] = true
+	}
 	if replay {
 		report["replay"] = d.replay(t, clients, messages, replies)
 	} else if mode == "faults" && slices.Contains(replies, "") {
@@ -668,11 +678,14 @@ func TestLoadSeparatesShedAndUnconfirmed(t *testing.T) {
 }
 
 func TestLoadWriterLockEvidence(t *testing.T) {
+	if _, _, err := writerTiming("0 5000000\n", io.ErrUnexpectedEOF); err == nil {
+		t.Fatal("accepted timing from a failed helper")
+	}
 	for raw, ok := range map[string]bool{
 		"0 5000000\n": true, "1122300 5000034\n": true,
 		"": false, "0 4999999": false, "1 -5": false, "-1 5000000": false, "5 5000000 extra": false,
 	} {
-		_, _, err := writerTiming(raw)
+		_, _, err := writerTiming(raw, nil)
 		if (err == nil) != ok {
 			t.Errorf("lock timing %q: %v", raw, err)
 		}
