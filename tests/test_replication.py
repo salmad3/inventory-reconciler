@@ -511,11 +511,16 @@ class Streaming(TestCase):
                 source += len(frame).to_bytes(4, "big") + frame
             with closing(Session(cfg)) as worker:
                 inserts = 0
+                key_checks = settings = 0
                 execute = worker.execute
 
                 def conflict(sql, args=()):
-                    nonlocal inserts
+                    nonlocal inserts, key_checks, settings
                     result = execute(sql, args)
+                    if "SELECT check_key FROM identity" in sql:
+                        key_checks += 1
+                    if "SET LOCAL jit" in sql:
+                        settings += 1
                     if "INSERT INTO deliveries" in sql:
                         inserts += 1
                         if inserts == 2:
@@ -544,6 +549,9 @@ class Streaming(TestCase):
                 ):
                     rows = deliver()
                 self.assertEqual(inserts, 4)
+                # One read snapshot followed by two independent write attempts.
+                # Recheck the key and restore local settings after rollback.
+                self.assertEqual((key_checks, settings), (3, 2))
                 self.assertEqual(checks.call_count, 2)
                 self.assertEqual([r["status"] for r in rows], [201, 201])
                 self.assertEqual(sum(r.get("retries", 0) for r in rows), 1)

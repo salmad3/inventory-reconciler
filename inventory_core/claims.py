@@ -134,7 +134,6 @@ def _index(db, pending):
     db.execute("INSERT INTO counts VALUES(?,?,?) ON CONFLICT DO NOTHING", pending.count)
     if isinstance(db, Session):
         db.insert_observations(pending.observations)
-        db.focus_on_indexes()
     else:
         db.executemany(
             "INSERT INTO observations VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",

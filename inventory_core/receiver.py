@@ -230,7 +230,6 @@ class Prepared:
         return response
 
     def write(self, root, db):
-        verify_store(db, self.key)
         if policy(root, self.pin) != (self.partner, self.grant):
             raise Denied
         existing = lookup(db, self.token, self.digest)
@@ -354,6 +353,12 @@ def _commit(root, reviews, session, began, *, grouped=False, persist_journal=Fal
                         "persist",
                     ):
                         raise Unavailable
+                # The identity table is immutable within a delivery. Check
+                # each distinct key once in this snapshot, including retries.
+                for key in {review.key for review in reviews}:
+                    verify_store(db, key)
+                if isinstance(db, Session):
+                    db.focus_on_indexes()
                 # Never retain a decision from a rolled-back attempt. A
                 # revoked grant is detected before that review can write.
                 results = []
