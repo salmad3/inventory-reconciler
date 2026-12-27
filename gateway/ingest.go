@@ -81,7 +81,7 @@ func (b outbox) producerWindow(n int) (*outbox, error) {
 func readStream(ctx context.Context, src io.Reader, items chan<- inputRow, outstanding chan struct{}) error {
 	defer close(items)
 	input := bufio.NewReaderSize(src, 2*maxBody)
-	bad := errors.New("invalid or incomplete outbox input line")
+	bad := errors.New("invalid or incomplete input line")
 	for {
 		// Count decoded rows through the complete acknowledgment. The
 		// buffered reader and the pipe may still hold undecoded bytes.

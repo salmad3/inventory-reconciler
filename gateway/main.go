@@ -133,25 +133,32 @@ func submit(ctx context.Context, args []string) error {
 	addresses := fs.String("routes", "", "ordered private gateway addresses for this origin")
 	id := fs.String("id", "", "stable lowercase UUID for this batch")
 	file := fs.String("batch", "", "owner-only JSON evidence file")
+	stream := fs.Bool("stream", false, "submit one retained input line at a time and print its receipt")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
 		return errors.New("unexpected arguments")
 	}
+	if *stream && (*file != "" || *id != "") {
+		return errors.New("cannot combine -stream with -batch or -id")
+	}
 	c, err := loadIdentity(*identity, false)
 	if err != nil {
 		return err
-	}
-	data, err := readPrivate(*file, maxBody)
-	if err != nil {
-		return errors.New("cannot read private evidence file")
 	}
 	tr, err := deliveryRoutes(c, *addresses)
 	if err != nil {
 		return err
 	}
 	defer tr.CloseIdleConnections()
+	if *stream {
+		return submitStream(ctx, os.Stdin, os.Stdout, tr, *base)
+	}
+	data, err := readPrivate(*file, maxBody)
+	if err != nil {
+		return errors.New("cannot read private evidence file")
+	}
 	ack, err := deliver(ctx, tr, *base, *id, data)
 	if err != nil {
 		return err
