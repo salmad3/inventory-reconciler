@@ -42,8 +42,8 @@ func TestStorageGuardRejectsReplacement(t *testing.T) {
 		t.Fatal("preflight accepted replacement")
 	}
 	d := s.g.pool.submit(t.Context(), w, s.pin, sampleID, s.data)
-	if d.Status != 503 || d.Cause != "local_state" || d.Receipt != "" {
-		t.Fatal("delivery to replacement index", d.Status)
+	if d.Status != 503 || deliveryCause(d) != "storage_placement" || d.Receipt != "" {
+		t.Fatal("replacement index", d.Status, deliveryCause(d))
 	}
 	check(t, os.Rename(index, index+".new"))
 	check(t, os.Rename(index+".old", index))
@@ -51,5 +51,9 @@ func TestStorageGuardRejectsReplacement(t *testing.T) {
 	check(t, os.Mkdir(other, 0700))
 	if w.volumes.current() {
 		t.Fatal("accepted replacement reference")
+	}
+	d = s.g.pool.submit(t.Context(), w, s.pin, sampleID, s.data)
+	if d.Status != 503 || deliveryCause(d) != "storage_placement" || d.Receipt != "" {
+		t.Fatal("replacement reference", d.Status, deliveryCause(d))
 	}
 }

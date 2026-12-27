@@ -317,7 +317,7 @@ func (pool *workerPool) execute(ctx context.Context, w worker, batch []*delivery
 		return failed(interrupted(ctx))
 	}
 	if !w.volumes.current() {
-		return failed(decision{Status: 503, Cause: "local_state"})
+		return failed(decision{Status: 503, Cause: "storage_placement"})
 	}
 	p := pool.take(w, len(batch))
 	if p == nil {

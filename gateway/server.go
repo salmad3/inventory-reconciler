@@ -154,7 +154,7 @@ func deliveryCause(r decision) string {
 	switch r.Cause {
 	case "serialization", "deadlock", "unique_violation", "lock_timeout", "delivery_lock_timeout", "statement_cancelled",
 		"database_shutdown", "database_starting", "connection_limit", "database_error", "database_connection",
-		"standby_guard", "primary_guard", "replica_mismatch", "store_check", "local_state",
+		"standby_guard", "primary_guard", "replica_mismatch", "store_check", "local_state", "storage_placement",
 		"worker_start", "queue_timeout", "worker_timeout", "worker_cancelled", "worker_protocol", "storage_wait_timeout":
 		return r.Cause
 	}
