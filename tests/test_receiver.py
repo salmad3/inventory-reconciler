@@ -313,6 +313,151 @@ os._exit(10)
             buf += len(frame).to_bytes(4, "big") + frame
         return bytes(buf)
 
+    def persistent_group(self, *rows):
+        stream = io.BytesIO(self.framed(*rows) + b"+")
+        out = io.BytesIO()
+        self.assertEqual(
+            stream_reviews(
+                self.root,
+                stream,
+                out,
+                coordinated=True,
+                grouped=True,
+                persist_journal=True,
+            ),
+            0,
+        )
+        permit, *answers = out.getvalue().splitlines()
+        self.assertEqual(permit, b"write")
+        return list(map(json.loads, answers))
+
+    def test_journal_reuse_only_for_explicit_rollback_writes(self):
+        journal = self.db.with_name("index.db-journal")
+        self.send(self.data)
+        self.assertFalse(journal.exists())
+        first = None
+        for n in range(2):
+            message = ident(810 + n)
+            provision(
+                self.reg.with_name(message + ".json"), json.loads(self.reg.read_text())
+            )
+            row = PIN, message, self.data
+            created, replayed = self.persistent_group(row, row)
+            self.assertEqual([created["status"], replayed["status"]], [201, 200])
+            self.assertEqual(created["receipt"], replayed["receipt"])
+            info = journal.stat()
+            self.assertGreater(info.st_size, 512)
+            with journal.open("rb") as stream:
+                self.assertEqual(stream.read(28), bytes(28))
+            self.assertEqual(info.st_mode & 0o077, 0)
+            if first is not None:
+                self.assertEqual(info.st_ino, first)
+            first = info.st_ino
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("delete",))
+        self.assertEqual(self.count()[1], 3)
+
+    def test_journal_reuse_recovers_a_crash_mid_group(self):
+        first = PIN, MESSAGE, self.data
+        second = PIN, ident(815), self.data
+        provision(
+            self.reg.with_name(second[1] + ".json"), json.loads(self.reg.read_text())
+        )
+        # The first member has staged a receipt. Force dirty pages out of the
+        # cache and exit without running rollback or writing a reply.
+        program = """import os, sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from inventory_core.receiver import Prepared, stream_reviews
+write = Prepared.write
+def interrupt(self, root, db):
+    assert db.execute("PRAGMA synchronous").fetchone() == (2,)
+    assert db.execute("PRAGMA journal_mode").fetchone() == ("persist",)
+    db.execute("PRAGMA cache_size=2")
+    assert write(self, root, db)["status"] == 201
+    for i in range(2000):
+        db.execute("INSERT INTO observations VALUES(?,?,?,?,0)",
+                   (str(i)*24,str(i),"row","revision"))
+    os._exit(10)
+Prepared.write = interrupt
+stream_reviews(Path(sys.argv[2]), sys.stdin.buffer, sys.stdout.buffer,
+               grouped=True, coordinated=True, persist_journal=True)
+"""
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                program,
+                str(Path(__file__).resolve().parents[1]),
+                str(self.root),
+            ],
+            input=self.framed(first, second) + b"+",
+            stdout=subprocess.PIPE,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(child.returncode, 10)
+        self.assertEqual(child.stdout, b"write\n")
+        self.assertGreater(self.db.with_name("index.db-journal").stat().st_size, 512)
+        self.assertEqual(
+            admin(self.root, "check", persist_journal=True), {"status": 200}
+        )
+        self.assertEqual(self.count(), (0, 0))
+        created = self.persistent_group(first, second)
+        self.assertEqual([row["status"] for row in created], [201, 201])
+        self.assertEqual(self.count(), (2, 2))
+        self.assertEqual([row["sequence"] for row in created], [1, 2])
+        self.assertEqual(
+            self.send(self.data), {"status": 200, "receipt": created[0]["receipt"]}
+        )
+
+    def test_journal_reuse_refuses_wal_without_migration(self):
+        admin(self.root, "enable-wal")
+        (result,) = self.persistent_group((PIN, MESSAGE, self.data))
+        self.assertEqual(result["status"], 503)
+        self.assertNotIn("receipt", result)
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+        self.assertEqual(self.count(), (0, 0))
+        self.assertEqual(self.send(self.data)["status"], 201)
+
+    def test_journal_reuse_refuses_unsafe_sidecars(self):
+        journal = self.db.with_name("index.db-journal")
+        target = self.root / "unrelated"
+        target.write_bytes(b"preserve")
+        target.chmod(0o600)
+        for kind in ("hardlink", "symlink", "permissions"):
+            with self.subTest(kind=kind):
+                if kind == "hardlink":
+                    journal.hardlink_to(target)
+                elif kind == "symlink":
+                    journal.symlink_to(target)
+                else:
+                    journal.touch()
+                    journal.chmod(0o644)
+                out = io.BytesIO()
+                raw = self.framed((PIN, MESSAGE, self.data))
+                self.assertEqual(
+                    stream_reviews(
+                        self.root,
+                        io.BytesIO(raw),
+                        out,
+                        grouped=True,
+                        coordinated=True,
+                        persist_journal=True,
+                    ),
+                    0,
+                )
+                self.assertNotIn(b"write", out.getvalue())
+                result = json.loads(out.getvalue())
+                self.assertEqual(result["status"], 503)
+                self.assertNotIn("receipt", result)
+                self.assertEqual(target.read_bytes(), b"preserve")
+                journal.unlink()
+                self.assertEqual(self.count(), (0, 0))
+
     def test_grouped_replies_preserve_order_and_duplicate_semantics(self):
         first = PIN, MESSAGE, self.data
         second = PIN, ident(802), self.data
@@ -412,18 +557,24 @@ os._exit(10)
             c.execute("""CREATE TRIGGER fail_second BEFORE INSERT ON deliveries
                          WHEN (SELECT COUNT(*) FROM deliveries)=1
                          BEGIN SELECT RAISE(ABORT, 'test rollback'); END""")
-        sink = io.BytesIO()
-        raw = self.framed((PIN, MESSAGE, self.data), (PIN, second, self.data))
-        self.assertEqual(
-            stream_reviews(
-                self.root, io.BytesIO(raw + b"+"), sink, coordinated=True, grouped=True
-            ),
-            0,
-        )
-        rows = [json.loads(line) for line in sink.getvalue().splitlines()[1:]]
-        self.assertEqual([r["status"] for r in rows], [503, 503])
-        self.assertTrue(all("receipt" not in r for r in rows))
-        self.assertEqual(self.count(), (0, 0))
+        for persist in (False, True):
+            sink = io.BytesIO()
+            raw = self.framed((PIN, MESSAGE, self.data), (PIN, second, self.data))
+            self.assertEqual(
+                stream_reviews(
+                    self.root,
+                    io.BytesIO(raw + b"+"),
+                    sink,
+                    coordinated=True,
+                    grouped=True,
+                    persist_journal=persist,
+                ),
+                0,
+            )
+            rows = [json.loads(line) for line in sink.getvalue().splitlines()[1:]]
+            self.assertEqual([r["status"] for r in rows], [503, 503])
+            self.assertTrue(all("receipt" not in r for r in rows))
+            self.assertEqual(self.count(), (0, 0))
 
     def test_incomplete_or_oversized_group_never_reserves_the_writer(self):
         one = (PIN, MESSAGE, self.data)

@@ -589,6 +589,8 @@ class Postgres(TestCase):
         self.assertEqual(self.send((MESSAGE, self.body))["status"], 201)
         with self.assertRaises(Unavailable):
             admin(self.root, "enable-wal")
+        with self.assertRaises(Unavailable):
+            admin(self.root, "check", persist_journal=True)
         (self.root / "index.db").touch()
         with self.assertRaises(Unavailable):
             admin(self.root, "check")

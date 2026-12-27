@@ -316,7 +316,14 @@ def _probe(root, rows, session):
     return matches, ordered
 
 
-def _commit(root, reviews, session, began, *, grouped=False):
+def _require_rollback(db):
+    if not isinstance(db, sqlite3.Connection) or db.execute(
+        "PRAGMA main.journal_mode"
+    ).fetchone() != ("delete",):
+        raise Unavailable
+
+
+def _commit(root, reviews, session, began, *, grouped=False, persist_journal=False):
     ordered = any(r.ordered for r in reviews)
     # Decide before the first write. Never downgrade a waiting lock. Every retry
     # rechecks the grant and redoes the entire serializable transaction.
@@ -339,6 +346,14 @@ def _commit(root, reviews, session, began, *, grouped=False):
                 session=session,
                 lock=lock,
             ) as db:
+                if persist_journal:
+                    # BEGIN IMMEDIATE pins the journal mode. Select a rollback
+                    # strategy on this connection only, before the first write.
+                    _require_rollback(db)
+                    if db.execute("PRAGMA main.journal_mode=PERSIST").fetchone() != (
+                        "persist",
+                    ):
+                        raise Unavailable
                 # Never retain a decision from a rolled-back attempt. A
                 # revoked grant is detected before that review can write.
                 results = []
@@ -378,7 +393,9 @@ def _commit(root, reviews, session, began, *, grouped=False):
             attempt += 1
 
 
-def admin(root, action, receipt=None):
+def admin(root, action, receipt=None, *, persist_journal=False):
+    if persist_journal and (action != "check" or database_config(root) is not None):
+        raise Unavailable
     key = secret(root)
     path = root / "index.db"
     if action == "enable-wal":
@@ -394,6 +411,8 @@ def admin(root, action, receipt=None):
             return {"status": 200, "journal_mode": "wal"}
     create = action == "init"
     with transaction(root, write=create, create=create, administrative=True) as db:
+        if persist_journal:
+            _require_rollback(db)
         if create:
             _initialize(db, key)
         else:
@@ -472,7 +491,7 @@ def _decision(action, *args, diagnostic=True):
 MAX_GROUP = 8
 
 
-def _deliver_group(root, frames, reserve, session):
+def _deliver_group(root, frames, reserve, session, *, persist_journal):
     # Resolve malformed input, denials and existing receipts independently.
     # A new delivery can only be confirmed after the entire commit succeeds.
     began = time.monotonic()
@@ -498,7 +517,16 @@ def _deliver_group(root, frames, reserve, session):
     if reserve:
         reserve()
     reviews = [answers[i] for i in fresh]
-    results = _decision(lambda: _commit(root, reviews, session, began, grouped=True))
+    results = _decision(
+        lambda: _commit(
+            root,
+            reviews,
+            session,
+            began,
+            grouped=True,
+            persist_journal=persist_journal,
+        )
+    )
     if isinstance(results, dict):
         # A storage failure cannot permanently reject other callers' IDs.
         failure = (
@@ -521,8 +549,18 @@ def _deliver_group(root, frames, reserve, session):
 # Read a complete group before staging anything. A broken frame ends the
 # session. Only an explicitly negotiated pipe carries a one-byte count.
 def stream_reviews(
-    root, source, sink, *, coordinated=False, session=None, grouped=False
+    root,
+    source,
+    sink,
+    *,
+    coordinated=False,
+    session=None,
+    grouped=False,
+    persist_journal=False,
 ):
+    if persist_journal and (not grouped or session is not None):
+        raise Unavailable
+
     def reserve_writer():
         sink.write(b"write\n")
         sink.flush()
@@ -552,7 +590,9 @@ def stream_reviews(
         try:
             reserve = reserve_writer if coordinated else None
             if grouped:
-                responses, owner = _deliver_group(root, frames, reserve, session)
+                responses, owner = _deliver_group(
+                    root, frames, reserve, session, persist_journal=persist_journal
+                )
             else:
                 owner = 0
                 responses = [
@@ -594,9 +634,13 @@ def main():
     p.add_argument("--receipt")
     p.add_argument("--announce", action="store_true")
     p.add_argument("--groups", action="store_true")
+    p.add_argument("--persist-journal", action="store_true")
     args = p.parse_args()
     if args.groups and args.action not in ("check", "coordinated"):
         p.error("--groups requires check or coordinated")
+
+    if args.persist_journal and not args.groups:
+        p.error("--persist-journal requires --groups")
 
     def announce():
         sys.stdout.buffer.write(b"groups 2\n" if args.groups else b"ready 2\n")
@@ -605,6 +649,8 @@ def main():
     if args.action == "coordinated":
         config = database_config(args.directory)
         if config is not None:
+            if args.persist_journal:
+                return 1
             with closing(Session(config)) as session:
                 if args.announce:
                     with session.transaction(False) as db:
@@ -620,7 +666,10 @@ def main():
         # An idle handle keeps WAL state alive across short transactions.
         # No snapshot, key or authorization survives a request.
         with private_connection(args.directory / "index.db", write=True) as anchor:
-            anchor.execute("PRAGMA journal_mode").fetchone()
+            if args.persist_journal:
+                _require_rollback(anchor)
+            else:
+                anchor.execute("PRAGMA journal_mode").fetchone()
             if args.announce:
                 verify_store(anchor, secret(args.directory))
                 announce()
@@ -630,6 +679,7 @@ def main():
                 sys.stdout.buffer,
                 coordinated=True,
                 grouped=args.groups,
+                persist_journal=args.persist_journal,
             )
     if args.action == "stream":
         return stream_reviews(args.directory, sys.stdin.buffer, sys.stdout.buffer)
@@ -637,13 +687,20 @@ def main():
         result = handle(args.directory, sys.stdin.buffer)
     else:
         try:
-            result = admin(args.directory, args.action, args.receipt)
+            result = admin(
+                args.directory,
+                args.action,
+                args.receipt,
+                persist_journal=args.persist_journal,
+            )
         except (Invalid, Unavailable, OSError, sqlite3.Error):
             return 1
         if args.action == "check":
             result["protocol"] = 2
             if args.groups:
                 result["group_size"] = MAX_GROUP
+                if args.persist_journal:
+                    result["persist_journal"] = True
     print(canonical(result))
     if args.action != "receive" and result.get("status", 200) != 200:
         return 1

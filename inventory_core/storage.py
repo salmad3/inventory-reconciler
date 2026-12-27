@@ -27,6 +27,16 @@ def _check(condition, message):
         raise InvalidStore(message)
 
 
+def _private_file(info):
+    _check(
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and not (info.st_mode & 0o077)
+        and info.st_nlink == 1,
+        "expected a private local database",
+    )
+
+
 @contextmanager
 def private_connection(path, *, write, create=False):
     # Caller controls the parent directory. Never follow a final symlink.
@@ -45,14 +55,15 @@ def private_connection(path, *, write, create=False):
             pass
         else:
             os.close(fd)
-    info = path.lstat()
-    _check(
-        stat.S_ISREG(info.st_mode)
-        and info.st_uid == os.geteuid()
-        and not (info.st_mode & 0o077)
-        and info.st_nlink == 1,
-        "expected a private local database",
-    )
+    _private_file(path.lstat())
+    # Opening the index can recover a hot journal before the first query.
+    # Never open, unlink or truncate another file through a sidecar link.
+    try:
+        journal = path.with_name(path.name + "-journal").lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        _private_file(journal)
     mode = "rw" if write else "ro"
     db = sqlite3.connect(
         path.as_uri() + "?mode=" + mode, uri=True, timeout=4, isolation_level=None
