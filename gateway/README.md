@@ -106,6 +106,10 @@ This operation persists the journal mode. It refuses an absent index or the wron
 
 Run one gateway per SQLite store. Splitting a ledger across stores can hide reuse of a movement ID. On a busy disk, [compare receiver commits](load/README.md#receiver-commits) with `-commit-groups -warm-workers 1 -admission-wait 1s -commit-wait 5ms`.
 
+If another workload competes for writes, [test the receiver on separate storage](load/README.md#sqlite-storage). Keep the full state directory on durable local storage. To check placement, pass `-separate-from /srv/other-workload` to `serve`. Use the absolute path of an existing directory on the competing filesystem.
+
+The gateway refuses to start if that directory and `index.db` share a filesystem. Before each dispatch it checks both file identities again. If either path disappears or points to a different object, the dispatch fails with HTTP 503 and the gateway logs `storage_placement`. Stop the gateway and verify both mounts before restarting. The check cannot stop a transaction in progress. Two filesystems can still share a physical disk.
+
 If you need rollback journaling, try adding `-persist-journal`. SQLite clears the journal header after a commit and reuses the file for the next write. Reusing the file can [reduce the time a producer waits for space](load/results.md#producer-restarts). The gateway requires grouped writes and refuses this option on WAL or PostgreSQL. Each writer still uses `synchronous=FULL`.
 
 **Old pages can remain in `index.db-journal`.** Protect it like the database and allow space for the largest transaction. Keep it with the index after a crash so SQLite can recover. To return to the default, restart the gateway without the flag. The setting applies only to that worker’s write connections.
@@ -201,7 +205,9 @@ The client checks the echoed ID and receipt format and follows no redirects. The
 
 The gateway asks clients to wait at least one second on HTTP 429 and 503. Consecutive 429 replies with that header raise the admission delay to two seconds and then four, plus jitter. The longer of the admission and transport delays applies. If the fifth attempt returns 429 with that header, the client reserves 17 seconds for the last attempt when time permits. It spreads that retry over the final third of the spare time, subject to the existing minimum delay. An unsupported `Retry-After` stops automatic retries.
 
-Keep the original bytes and ID until the receiver confirms delivery. If `submit` exits without a receipt, replay only unconfirmed entries at a controlled rate after recovery. A 200 recovers an existing receipt and a 201 records a new delivery. Investigate a 409 before sending more evidence under that ID. Use `outbox` below to retain pending reviews across restarts.
+When feeding `submit` from a retained file, start with [one active submission per identity](load/results.md#direct-submissions). Keep the original bytes and ID for each outstanding review. Count the wait in your scheduler against your delivery deadline. The CLI starts its own timer when it runs.
+
+After recovery, replay only unconfirmed entries at a controlled rate. A 200 recovers an existing receipt and a 201 records a new delivery. Investigate a 409 before sending more evidence under that ID. Use `outbox` below to retain pending reviews across restarts.
 
 On the receiver, use the returned receipt to look up the initial assessment. Run the conflict listing to find later changes affecting its review ID.
 

@@ -9,7 +9,9 @@ make gateway-load PROFILE=faults PYTHON=python3.12
 
 The smoke check sends 45 reviews from 16 identities. The fault drill schedules 32 reviews per second for 35 seconds. It restarts the gateway, requests a five-second writer lock and discards selected successful replies. The log gives the acquisition time and the time from acquisition through release separately.
 
-The direct sender keeps at most 256 submissions in flight. `client_shed` counts arrivals it skipped at that limit. `unattempted` counts other calls that ended before a transport attempt. A response code of zero means the client obtained no HTTP status. `attempted_unconfirmed` counts submissions that went to the transport without a verified receipt. Check `attempts_exhausted` to see how many used all six attempts.
+By default the direct sender keeps at most 256 submissions in flight. `client_shed` counts arrivals it skipped at that limit. `unattempted` counts other calls that ended before a transport attempt. A response code of zero means the client obtained no HTTP status. `attempted_unconfirmed` counts submissions that went to the transport without a verified receipt. Check `attempts_exhausted` to see how many used all six attempts.
+
+For `faults`, set `LOAD_SUBMIT_WINDOW=1` or `2` to limit active calls per certificate. The [sender](../submit_load_test.go) leaves later reviews in the input file. Each review has 40 seconds from scheduled arrival, including that wait. A review that expires in the file counts as unattempted. Compare the number confirmed before comparing `ack_p99_ms`, which includes only verified replies.
 
 When a receipt is missing, `faults` restarts the gateway and replays the original IDs and bytes for the missing receipts. The first pass still fails. Look under `replay` for the new audit. HTTP 200 recovered an existing receipt and HTTP 201 created one.
 
@@ -27,6 +29,18 @@ done
 The [durable drill](../durable_load_test.go) gives each identity a separate cursor over the input file and a window of four unconfirmed reviews. When a window fills, the cursor pauses and the receipt clock keeps running. Set `OUTBOX_GROUP` to at least two for this drill. Each watcher starts at two attempts per second and can reach twelve.
 
 The test runs the sender in process and the gateway separately over mutual TLS. For every fiftieth ID the sender discards the first success it sees. A restart can hide the original HTTP 201, so that first success can be HTTP 200. The audit requires all 22 discards, another attempt and an HTTP 200 for each replay. It verifies every receipt against the original bytes and checks the [backlog](results.md#lost-replies) against the window limit.
+
+### SQLite storage
+
+Repeat the paired drills with `LOAD_JOURNAL=persist`. Leave `LAB_STORAGE` unset for the baseline. For the second run, set `LAB_STORAGE_ROOT` to an absolute, owner-only directory on another filesystem and choose what to place there.
+
+| `LAB_STORAGE` | Files on the second filesystem |
+| --- | --- |
+| `writer` | Receiver state, including the index, journal and registers |
+| `senders` | Sender queues, for profiles with an outbox |
+| `all` | Receiver state and sender queues together |
+
+Each test creates fresh directories. The input file stays on the original filesystem. For simultaneous runs of `faults` and `durable-faults`, give each process the same `LOAD_START_AT` in RFC 3339 format. Choose a time within the next five minutes and allow for setup. A process that misses the start fails the test. Compare [receipt times](results.md#sqlite-storage) on the storage you intend to deploy.
 
 ## Producer restarts
 

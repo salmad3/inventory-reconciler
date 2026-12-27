@@ -76,9 +76,35 @@ Each row below pairs simultaneous outbox runs with one second for admission and 
 
 The last row used the [stricter reply loss check](README.md#durable-delivery-under-the-same-faults). The concurrent WAL run reached 13.96 seconds. The default rollback sender observed three HTTP 503s and the sender using journal reuse observed six. Both retried successfully.
 
-In the first row, the peak waiting at the source fell from 928 to 629 with journal reuse. The slowest 12 reviews still waited an average of 44.14 seconds for dispatch. The same journal setting produced widely different latencies as competing writes changed.
+In the first row, the peak waiting at the source fell from 928 to 629 with journal reuse. In the run with a p99 of 51.45 seconds, the slowest 12 reviews spent an average of 44.14 seconds waiting for dispatch, 3.34 seconds entering the queue, 4.12 seconds waiting for the final attempt and 0.39 seconds on that attempt.
 
-Against the same receiver using journal reuse, the direct sender confirmed 612 of 1,120 in that run. Offline replay found six existing receipts and created 502. The lock injection failed in the default direct run, so it provides no comparison. In a repeat under lighter load, both lock injections succeeded. The direct sender needed replay for 18 reviews with the default receiver and four with journal reuse.
+### SQLite storage
+
+Four [outbox drills](README.md#sqlite-storage) reused their rollback journals with the same 175 ms pause. A temporary memory volume held selected files. Input stayed on the internal disk. The loaded trial added three replicated PostgreSQL workloads and four direct senders. All eight SQLite drills in that trial shared a scheduled start.
+
+| Files on the memory volume | Baseline p99 | Loaded p99 | Peak waiting at source under load |
+| --- | ---: | ---: | ---: |
+| None | 7.80 s | 29.40 s | 535 |
+| Sender queues | 9.70 s | 30.36 s | 552 |
+| Receiver state | 8.82 s | 19.35 s | 458 |
+| Receiver state and sender queues | 8.89 s | 15.56 s | 339 |
+
+All eight runs verified 1,120 receipts each, including 22 lost replies. Under contention, moving the receiver cut the mean wait for dispatch among the slowest 12 reviews from 23.40 to 14.81 seconds. Moving only the queues left the receiver competing for disk writes. The memory volume was volatile. Repeat on independent durable storage before sizing a deployment.
+
+### Direct submissions
+
+In the direct drill alongside the 51.45-second outbox run, 612 of 1,120 submissions returned receipts. The client skipped 354 arrivals at its limit of 256 active submissions. Another 154 exhausted six attempts each. The receiver had already committed six of those. Replaying the 508 original IDs and bytes recovered those six receipts and created 502 in 121.25 seconds. The first pass failed. The direct control with the default rollback journal failed to acquire the test lock, so it provides no comparison.
+
+In the synchronized trial, the same client confirmed 739 submissions on shared storage and 1,030 with the receiver on the memory volume. Limiting the [test sender](../submit_load_test.go) to one active call per certificate confirmed all 1,120 on each layout. Each review had 40 seconds from scheduled arrival, including the wait in the input file. Receipt p99 was 31.28 seconds on shared storage and 14.72 seconds with the receiver on the memory volume. On shared storage, HTTP 429 responses fell from 2,057 to 49.
+
+Two more trials compared direct senders on the internal disk during a failover drill. Each cell counts verified receipts before replay, out of 1,120 scheduled reviews.
+
+| Receiver commit | Up to 256 active calls | Two per certificate | One per certificate |
+| --- | ---: | ---: | ---: |
+| Added 175 ms | 924 | 1,117 | 1,120 |
+| No added delay | 1,096 | 1,118 | 1,120 |
+
+The second trial also ran two replicated workloads. Replay recovered five existing receipts and created 19 for the original sender. Both missing receipts for the sender with two active calls required new commits. With one active call per certificate, receipt p99 reached 18.16 seconds. A separate outbox verified all 1,120 at 11.44 seconds p99. The outbox can retry past the direct client’s deadline.
 
 ## Failover
 
@@ -113,6 +139,6 @@ LOAD_WARM=1 LOAD_COMMIT_GROUPS=1 LOAD_JOURNAL=wal \
   go test -C gateway -race -count=1 -timeout=5m -v -run '^TestGatewayLoad$' .
 ```
 
-The journal comparisons used Go 1.27.4, Python 3.12.11, SQLite 3.50.4, psycopg 3.3.10 and PostgreSQL 18.7 on Apple silicon. All live databases and journals shared a disk. Only [catalog preparation](../../docs/verification.md#primary-setup-under-disk-contention) used a separate memory volume. The Go race detector monitored the producer tests.
+The journal comparisons used Go 1.27.4, Python 3.12.11, SQLite 3.50.4, psycopg 3.3.10 and PostgreSQL 18.7 on Apple silicon. Outside the [storage comparison](#sqlite-storage), live databases and journals shared a disk. Some runs used a separate memory volume for [catalog preparation](../../docs/verification.md#primary-setup-under-disk-contention). The Go race detector monitored the producer tests.
 
 The commands use ordinary commits. For the delayed drills, a disposable copy of [the SQLite worker](../../inventory_core/storage.py) slept immediately before `db.commit()` in `private_db`. The pause applied only to writes to an existing `index.db` with `db.total_changes > 0`. Source journals, reads and initialization used normal storage timing.
