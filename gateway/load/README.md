@@ -7,9 +7,26 @@ make gateway-load PROFILE=smoke PYTHON=python3.12
 make gateway-load PROFILE=faults PYTHON=python3.12
 ```
 
-The smoke check sends 45 reviews from 16 identities. The fault drill sends 32 reviews per second for 35 seconds. It interrupts the gateway, holds a writer lock and discards selected successful replies. Inspect the per-stage response codes and the final receipt count. A response code of zero means the client obtained no HTTP status.
+The smoke check sends 45 reviews from 16 identities. The fault drill schedules 32 reviews per second for 35 seconds. It restarts the gateway, requests a five-second writer lock and discards selected successful replies. The log gives the acquisition time and the time from acquisition through release separately.
 
-The `faults` drill exercises direct submission without an outbox. Any missing receipt fails the run. The [local results](results.md) separate first-pass failures from later recovery.
+The direct sender keeps at most 256 submissions in flight. `client_shed` counts arrivals it skipped at that limit. `unattempted` counts other calls that ended before a transport attempt. A response code of zero means the client obtained no HTTP status. `attempted_unconfirmed` counts submissions that went to the transport without a verified receipt. Check `attempts_exhausted` to see how many used all six attempts.
+
+When a receipt is missing, `faults` restarts the gateway and replays the original IDs and bytes for the missing receipts. The first pass still fails. Look under `replay` for the new audit. HTTP 200 recovered an existing receipt and HTTP 201 created one.
+
+### Durable delivery under the same faults
+
+```sh
+for profile in faults durable-faults; do
+  LOAD_JOURNAL=wal LOAD_COMMIT_GROUPS=1 LOAD_WARM=1 \
+    LOAD_ADMISSION=1s LOAD_COMMIT_WAIT=5ms LOAD_TIMINGS=1 \
+    OUTBOX_GROUP=4 OUTBOX_WAIT=50ms OUTBOX_LIMIT=16 \
+    make gateway-load PROFILE="$profile" PYTHON=python3.12
+done
+```
+
+The [durable drill](../durable_load_test.go) gives each identity a separate cursor over the input file and a window of four unconfirmed reviews. When a window fills, the cursor pauses and the receipt clock keeps running. Set `OUTBOX_GROUP` to at least two for this drill. Each watcher starts at two attempts per second and can reach twelve.
+
+The test runs the sender in process so it can discard the first HTTP 201 for every fiftieth ID. The real gateway runs separately over mutual TLS. The audit requires an HTTP 200 for each discarded reply, verifies every receipt against the original bytes and checks the [backlog](results.md#lost-replies) against the window limit.
 
 ## Producer restarts
 
@@ -22,7 +39,7 @@ LOAD_JOURNAL=wal LOAD_ADMISSION=100ms LOAD_TIMINGS=1 make gateway-load PROFILE=p
 
 Sixteen producers each submit 64 reviews through a four-entry window. The test kills eight producers after their first four entries reach disk. Their replacements repeat the original input without using any earlier acknowledgments. Consumers start once every producer has filled its window. Each queue has 16 slots.
 
-Each batch can wait 45 seconds for space. The test allows 90 seconds from queue creation through receipt checks, including restarts. An unexpected producer exit, a missing acknowledgment or a late drain fails the run. The offline check then compares every receipt with the receiver’s records. With `LOAD_TIMINGS=1`, the report groups refusals by cause and five-second interval.
+Each batch can wait 45 seconds for space. The test allows 90 seconds from queue creation through receipt checks, including restarts. An unexpected producer exit, a missing acknowledgment or a late drain fails the run. After all queues have started, a timeout or exit 75 triggers a separate recovery check. The harness restarts the gateway, reopens the same queues and repeats the full input. The original failure stands. Each completed pass compares every receipt with the receiver’s records. With `LOAD_TIMINGS=1`, the report groups refusals by cause and five-second interval.
 
 ## Receiver commits
 
@@ -36,7 +53,7 @@ for groups in 0 1; do
 done
 ```
 
-Compare the [shared disk results](results.md#shared-storage) with a repeat on your own filesystem.
+To test whether a short wait fills the next commit, repeat the grouped run with `LOAD_COMMIT_WAIT=5ms` and `LOAD_ADMISSION=1s`. Compare the [shared disk results](results.md#producer-restarts) with a repeat on your own filesystem.
 
 With `LOAD_TIMINGS=1`, the producer log reports handler responses even when the deadline expires. The grouped receiver logs the number of new, verified receipts per commit. A retry that finds an existing receipt adds nothing to this count. The replicated drill reports the same distribution per gateway in `created_per_commit`. A crash can interrupt logging. Use the final receipt audit to check completeness.
 

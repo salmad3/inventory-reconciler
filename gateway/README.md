@@ -104,7 +104,7 @@ For concurrent readers on a local filesystem, enable SQLite write-ahead logging 
 
 This operation persists the journal mode. It refuses an absent index or the wrong claims key. Workers keep an idle connection open so independent transactions can share WAL state. Commits use `synchronous=FULL`. Use the SQLite backup API for a live database. Copying the main file alone can omit committed entries. Monitor checkpoint progress, long readers, free space and WAL size. Keep the database, WAL and shared memory on the same local host.
 
-SQLite allows one active writer. Run one gateway per store. For concurrent producers on a busy disk, test WAL with `-commit-groups -warm-workers 1 -admission-wait 100ms` before relying on the queue deadline. Splitting one ledger across stores can hide reuse of a movement ID. Use the [load harness](load/README.md) to test your storage.
+SQLite allows one active writer. Run one gateway per store. For concurrent producers on a busy disk, [test WAL](load/results.md#producer-restarts) with `-commit-groups -warm-workers 1 -admission-wait 1s -commit-wait 5ms` before relying on the queue deadline. Splitting one ledger across stores can hide reuse of a movement ID. Use the [load harness](load/README.md) to test your storage.
 
 ### Use PostgreSQL
 
@@ -144,7 +144,7 @@ private/gateway serve -listen 127.0.0.1:8443 \
   -identity "$PWD/private/server" -state "$state" -python "$python"
 ```
 
-By default a full worker pool refuses another request immediately. Use `-admission-wait 100ms` to let a short burst wait for an available worker. The maximum is 250 ms. At most eight requests can wait in addition to eight active slots. The two-request limit per certificate includes both. The gateway reads the body only after assigning a slot. A timeout or full queue returns HTTP 429. Use `-warm-workers 4` to start four checked processes before listening. Startup time and connection use increase with that setting.
+By default a full worker pool refuses another request immediately. Use `-admission-wait 100ms` to let a short burst wait for an available worker. The maximum is 250 ms for individual writes and two seconds with `-commit-groups`. At most eight requests can wait in addition to eight active slots. The two-request limit per certificate includes both. The gateway reads the body only after assigning a slot. A timeout or full queue returns HTTP 429. Use `-warm-workers 4` to start four checked processes before listening. Startup time and connection use increase with that setting.
 
 Keep the fixed eight slots unless [load tests](load/README.md#backlog-and-admission) show that reducing concurrency helps. With `-adaptive-admission`, a worker timeout, an exhausted delivery lock wait or two consecutive verified replies taking at least 750 ms each can halve the active limit to a minimum of four. The [controller](admission.go) times the worker call, excluding uploads and the wait for storage readiness.
 
@@ -160,7 +160,11 @@ The listener accepts a loopback or private IP literal. Restrict routing and fire
 
 ### Commit waiting reviews together
 
-If the receiver spends most of its time waiting for writes, [compare delivery times](load/README.md#receiver-commits) with `-commit-groups`. This option uses one worker per gateway. Set `-warm-workers` to zero or one. An idle worker takes the first review immediately. A busy worker finishes its current group, then takes waiting reviews in order, up to eight requests and 1 MiB of combined bodies. The nine-second worker budget includes queue time. The earliest deadline applies to the group. The gateway starts a separate group if adding the next request would put the deadlines more than one second apart.
+If the receiver spends most of its time waiting for writes, [compare delivery times](load/README.md#receiver-commits) with `-commit-groups`. This option uses one worker per gateway. Set `-warm-workers` to zero or one. By default the worker takes the oldest waiting reviews as soon as it is free. A group can contain up to eight requests and 1 MiB of combined bodies.
+
+If the worker alternates between single reviews and large groups, try `-commit-wait 5ms`. This gives callers taking over released slots time to join the next write. The wait also adds latency when traffic is light. It ends early when the group fills or the next review needs a separate group. New arrivals never reset the timer. The maximum is 25 ms.
+
+The nine-second worker budget includes queue time and the wait to fill a group. The earliest deadline applies to the group. The gateway starts a separate group if adding the next request would put the deadlines more than one second apart.
 
 A `queue_timeout` means the request expired before dispatch. A `worker_timeout` means the worker budget expired during dispatch or execution. Both return HTTP 503. A single stalled worker can cause both outcomes. Retain the original ID and bytes for every unconfirmed request.
 
