@@ -33,6 +33,7 @@ func serve(ctx context.Context, args []string) error {
 	state := fs.String("state", "", "private operator state directory")
 	python := fs.String("python", "", "absolute path to the installed Python interpreter")
 	groups := fs.Bool("commit-groups", false, "commit waiting reviews together using one receiver worker")
+	persist := fs.Bool("persist-journal", false, "retain the private SQLite rollback journal between group commits")
 	adaptive := fs.Bool("adaptive-admission", false, "adjust worker concurrency in response to slow delivery commits")
 	storage := fs.Duration("storage-wait", storageWait, "maximum wait for a recovering store (positive, up to 9s)")
 	wait := fs.Duration("admission-wait", 0, "maximum wait for a worker slot (250ms or 2s with -commit-groups)")
@@ -55,10 +56,18 @@ func serve(ctx context.Context, args []string) error {
 	if !validWaits(*groups, *wait, *gather) {
 		return errors.New("invalid admission or commit wait")
 	}
+	if *persist && !*groups {
+		return errors.New("-persist-journal requires -commit-groups")
+	}
 	if *groups && *warm > 1 {
 		return errors.New("group commits use at most one warm worker")
 	}
-	g := &gateway{keys: new(identities), backend: worker{python: *python, state: *state, groups: *groups}, admissionWait: *wait, storageWait: *storage}
+	g := &gateway{
+		keys:          new(identities),
+		backend:       worker{python: *python, state: *state, groups: *groups, persistJournal: *persist},
+		admissionWait: *wait,
+		storageWait:   *storage,
+	}
 	g.pool.groupWait = *gather
 	g.slots.adaptive = *adaptive
 	if err := g.keys.reload(*identity); err != nil {

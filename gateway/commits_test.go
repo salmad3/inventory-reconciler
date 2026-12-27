@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"testing/synctest"
@@ -301,4 +302,68 @@ func TestCommitWindowSkipsTightDeadlinesAndSplitGroups(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestCommitPersistentJournalRequiresSupport(t *testing.T) {
+	state := t.TempDir()
+	check(t, os.Chmod(state, 0700))
+	program := filepath.Join(state, "previous")
+	script := `#!/bin/sh
+echo '{"status":200,"protocol":2,"group_size":8}'
+`
+	check(t, os.WriteFile(program, []byte(script), 0700))
+	w := worker{state: state, python: program, groups: true}
+	if !w.ready(t.Context()) {
+		t.Fatal("existing group worker should still be accepted by default")
+	}
+	w.persistJournal = true
+	if w.ready(t.Context()) {
+		t.Fatal("worker did not confirm the requested journal mode")
+	}
+	err := serve(t.Context(), []string{"-state", state, "-python", program, "-persist-journal"})
+	if err == nil || err.Error() != "-persist-journal requires -commit-groups" {
+		t.Fatal("expected group requirement before identity setup", err)
+	}
+}
+
+func TestCommitPersistentJournal(t *testing.T) {
+	s := setup(t)
+	w := s.g.backend
+	w.persistJournal = true
+	if w.ready(t.Context()) {
+		t.Fatal("journal reuse requires grouped writes")
+	}
+	w.groups = true
+	if !w.ready(t.Context()) || !s.g.pool.warm(t.Context(), w, 1) {
+		t.Fatal("journal negotiation failed")
+	}
+	journal := filepath.Join(s.state, "index.db-journal")
+	if _, err := os.Lstat(journal); !os.IsNotExist(err) {
+		t.Fatal("preflight modified the journal")
+	}
+	first := s.g.pool.submit(t.Context(), w, s.pin, sampleID, s.data)
+	again := s.g.pool.submit(t.Context(), w, s.pin, sampleID, s.data)
+	if first.Status != 201 || first.Receipt == "" || again.Status != 200 || first.Receipt != again.Receipt {
+		t.Fatal("missing or changed receipt")
+	}
+	info, err := os.Lstat(journal)
+	check(t, err)
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() < 512 {
+		t.Fatal("expected a private rollback journal")
+	}
+}
+
+func TestCommitPersistentJournalRefusesWAL(t *testing.T) {
+	s := setup(t)
+	w := s.g.backend
+	check(t, exec.CommandContext(t.Context(), w.python, "-I", "-B", "-m", "inventory_core.receiver", "enable-wal", s.state).Run())
+	w.groups = true
+	w.persistJournal = true
+	if w.ready(t.Context()) || s.g.pool.warm(t.Context(), w, 1) {
+		t.Fatal("WAL receiver unexpectedly allowed journal reuse")
+	}
+	w.persistJournal = false
+	if !w.ready(t.Context()) {
+		t.Fatal("failed preflight damaged the WAL index")
+	}
 }

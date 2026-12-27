@@ -120,6 +120,9 @@ func (d *service) start(t *testing.T) {
 	if groups {
 		cmd.Args = append(cmd.Args, "-commit-groups")
 	}
+	if os.Getenv("LOAD_JOURNAL") == "persist" {
+		cmd.Args = append(cmd.Args, "-persist-journal")
+	}
 	if dwell := os.Getenv("LOAD_COMMIT_WAIT"); dwell != "" {
 		cmd.Args = append(cmd.Args, "-commit-wait", dwell)
 	}
@@ -404,6 +407,11 @@ func loadJournal(t *testing.T, s *site) string {
 	switch os.Getenv("LOAD_JOURNAL") {
 	case "", "delete":
 		return "delete"
+	case "persist":
+		if os.Getenv("LOAD_COMMIT_GROUPS") != "1" {
+			t.Fatal("persistent rollback journals require LOAD_COMMIT_GROUPS=1")
+		}
+		return "persist"
 	case "postgres":
 		// setup(t) creates a fresh, empty SQLite store in a t.TempDir().
 		// fresh() creates a unique test database, never an existing ledger.
@@ -421,7 +429,7 @@ func loadJournal(t *testing.T, s *site) string {
 		check(t, cmd.Run())
 		return "wal"
 	default:
-		t.Fatal("expected delete, wal or postgres")
+		t.Fatal("expected delete, persist, wal or postgres")
 		return ""
 	}
 }

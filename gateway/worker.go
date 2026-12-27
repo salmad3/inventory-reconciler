@@ -15,14 +15,17 @@ import (
 const workerLifetime = 256
 
 type worker struct {
-	python, state string
-	groups        bool
+	python, state          string
+	groups, persistJournal bool
 }
 
 func (w worker) command(ctx context.Context, action string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, w.python, "-I", "-B", "-m", "inventory_core.receiver", action, w.state)
 	if w.groups {
 		cmd.Args = append(cmd.Args, "--groups")
+	}
+	if w.persistJournal {
+		cmd.Args = append(cmd.Args, "--persist-journal")
 	}
 	cmd.Env = []string{"LC_ALL=C"}
 	cmd.Dir = w.state
@@ -35,9 +38,11 @@ func (w worker) ready(ctx context.Context) bool {
 	raw, err := w.command(check, "check").Output()
 	var r struct {
 		Status, Protocol int
-		GroupSize        int `json:"group_size"`
+		GroupSize        int  `json:"group_size"`
+		PersistJournal   bool `json:"persist_journal"`
 	}
-	return err == nil && json.Unmarshal(raw, &r) == nil && r.Status == 200 && r.Protocol == 2 && (!w.groups || r.GroupSize == maxWorkers)
+	return err == nil && json.Unmarshal(raw, &r) == nil && r.Status == 200 && r.Protocol == 2 &&
+		r.PersistJournal == w.persistJournal && (!w.groups || r.GroupSize == maxWorkers)
 }
 
 // The same read-only check used at startup verifies the index and both
