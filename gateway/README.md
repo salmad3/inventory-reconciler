@@ -205,7 +205,7 @@ The client checks the echoed ID and receipt format and follows no redirects. The
 
 The gateway asks clients to wait at least one second on HTTP 429 and 503. Consecutive 429 replies with that header raise the admission delay to two seconds and then four, plus jitter. The longer of the admission and transport delays applies. If the fifth attempt returns 429 with that header, the client reserves 17 seconds for the last attempt when time permits. It spreads that retry over the final third of the spare time, subject to the existing minimum delay. An unsupported `Retry-After` stops automatic retries.
 
-When feeding `submit` from a retained file, start with [one active submission per identity](load/results.md#direct-submissions). Keep the original bytes and ID for each outstanding review. Count the wait in your scheduler against your delivery deadline. The CLI starts its own timer when it runs.
+Use `submit` when your application can retain the original ID and bytes and reconcile missing replies. Start with [one active submission per identity](load/results.md#direct-submissions). Even that limit can leave reviews unconfirmed on a busy disk. Include the wait in your scheduler when measuring delivery time. The CLI starts its own timer when it runs.
 
 After recovery, replay only unconfirmed entries at a controlled rate. A 200 recovers an existing receipt and a 201 records a new delivery. Investigate a 409 before sending more evidence under that ID. Use `outbox` below to retain pending reviews across restarts.
 
