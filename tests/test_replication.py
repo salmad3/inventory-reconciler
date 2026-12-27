@@ -15,11 +15,74 @@ from unittest.mock import Mock, patch
 
 from inventory_core.postgres import DeliveryLock, Session
 from inventory_core.receiver import Unavailable, admin, handle, receive, stream_reviews
-from inventory_core.replication import validate
+from inventory_core.replication import Pair, validate
 from inventory_core.storage import InvalidStore, StoreFault
 from tests.cases import ident, review
 from tests.cluster import Lab, WaitSampler, temporary_cluster, wait_for
 from tests.test_receiver import MESSAGE, PARTNER, PIN, provision
+
+
+class ReceiptChecks(TestCase):
+    def setUp(self):
+        self.primary = Mock()
+        self.pair = Pair.__new__(Pair)
+        self.pair.config = {
+            "system_id": "1",
+            "primary": {"name": "alpha", "port": 1001},
+            "standby": {"name": "bravo", "port": 1002},
+        }
+        self.pair.replica = Mock()
+        self.row = (True, "digest", "receipt", "review", "outcome", "[]", "time")
+        self.primary.execute.return_value.fetchone.return_value = self.row
+        self.standby = self.pair.replica.execute.return_value.fetchone
+        self.standby.return_value = self.row
+
+    def confirm(self, digest="digest", status=201):
+        response = {"status": status}
+        if status != 409:
+            response["receipt"] = "receipt"
+        self.pair.confirm(self.primary, "token", digest, response)
+
+    def test_one_guarded_read_per_node_for_every_result(self):
+        self.confirm()
+        self.confirm(status=200)
+        self.confirm("changed", 409)
+        for node in (self.primary, self.pair.replica):
+            self.assertEqual(node.execute.call_count, 3)
+            for call in node.execute.call_args_list:
+                self.assertIn("review_guard.ready", call.args[0])
+                self.assertIn("inventory.deliveries", call.args[0])
+                self.assertIn("token", call.args[1])
+        with self.assertRaises(InvalidStore):
+            self.confirm("digest", 409)
+        with self.assertRaises(InvalidStore):
+            self.confirm("changed", 200)
+
+    def test_guard_failure_takes_precedence_over_missing_row(self):
+        self.standby.return_value = (False,) + (None,) * 6
+        with self.assertRaises(StoreFault) as caught:
+            self.confirm()
+        self.assertEqual(caught.exception.cause, "standby_guard")
+        self.primary.execute.return_value.fetchone.return_value = (False,) + (None,) * 6
+        with self.assertRaises(StoreFault) as caught:
+            self.confirm()
+        self.assertEqual(caught.exception.cause, "primary_guard")
+        self.assertEqual(self.standby.call_count, 1)
+
+    def test_missing_delivery_or_changed_replica_metadata_blocks_success(self):
+        for index in range(1, len(self.row)):
+            with self.subTest(index=index), self.assertRaises(StoreFault) as caught:
+                row = list(self.row)
+                row[index] = "different"
+                self.standby.return_value = tuple(row)
+                self.confirm()
+            self.assertEqual(caught.exception.cause, "replica_mismatch")
+        missing = (True,) + (None,) * 6
+        self.standby.return_value = missing
+        self.primary.execute.return_value.fetchone.return_value = missing
+        with self.assertRaises(StoreFault) as caught:
+            self.confirm()
+        self.assertEqual(caught.exception.cause, "replica_mismatch")
 
 
 class StorageSamples(TestCase):

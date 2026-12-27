@@ -117,28 +117,47 @@ class Pair:
         self.replica = self._open("standby")
         return self._open("primary")
 
-    def guard(self, primary):
+    def _nodes(self, primary):
         cfg = self.config
         writer, standby = cfg["primary"], cfg["standby"]
         for conn, node, peer, recovery in (
             (primary, writer, standby, False),
             (self.replica, standby, writer, True),
         ):
+            args = (
+                cfg["system_id"],
+                node["name"],
+                peer["name"],
+                peer["port"],
+                recovery,
+            )
+            yield conn, args, "standby_guard" if recovery else "primary_guard"
+
+    def guard(self, primary):
+        for conn, args, cause in self._nodes(primary):
             status = conn.execute(
-                "SELECT review_guard.ready(%s,%s,%s,%s,%s)",
-                (cfg["system_id"], node["name"], peer["name"], peer["port"], recovery),
+                "SELECT review_guard.ready(%s,%s,%s,%s,%s)", args
             ).fetchone()
             if status != (True,):
-                raise StoreFault("standby_guard" if recovery else "primary_guard")
+                raise StoreFault(cause)
 
     def confirm(self, primary, token, digest, response):
-        # A canceled replication wait can leave the row visible only on the
-        # writer. Check retries and conflicts as well as fresh receipts.
-        self.guard(primary)
-        sql = """SELECT digest,receipt,review,outcome,reasons,received_at
-        FROM inventory.deliveries WHERE token=%s"""
-        row = primary.execute(sql, (token,)).fetchone()
-        if row is None or self.replica.execute(sql, (token,)).fetchone() != row:
+        # A canceled replication wait can leave a delivery on the writer alone.
+        # Read readiness and the row in one statement on each pinned connection.
+        # Preserve the guard result even if this token is absent.
+        sql = """WITH status AS MATERIALIZED (
+            SELECT review_guard.ready(%s,%s,%s,%s,%s) AS ready
+        )
+        SELECT ready,d.digest,d.receipt,d.review,d.outcome,d.reasons,d.received_at
+        FROM status LEFT JOIN inventory.deliveries d ON ready AND d.token=%s"""
+        rows = []
+        for conn, args, cause in self._nodes(primary):
+            result = conn.execute(sql, (*args, token)).fetchone()
+            if not result or result[0] is not True:
+                raise StoreFault(cause)
+            rows.append(result[1:])
+        row, replica = rows
+        if row[0] is None or row != replica:
             raise StoreFault("replica_mismatch")
         if response["status"] == 409:
             _require(row[0] != digest)
