@@ -565,8 +565,8 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 		report["sources"] = plan.cohorts(p, latencies)
 	}
 	if durableFaults {
-		if discarded == 0 {
-			t.Fatal("no lost reply exercised")
+		if discarded != count/lossInterval || discarded == 0 {
+			t.Fatalf("discarded %d replies, expected %d", discarded, count/lossInterval)
 		}
 		report["discarded_replies"] = discarded
 		report["source_settings"] = plan

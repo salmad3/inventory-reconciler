@@ -286,7 +286,7 @@ func (s *deliverySample) send(ctx context.Context, tr *http.Transport, base stri
 			return nil, err
 		}
 		s.responses = append(s.responses, resp.StatusCode)
-		if loss && i%50 == 0 && s.discarded == 0 && resp.StatusCode == 201 {
+		if loss && i%lossInterval == 0 && s.discarded == 0 && receiptStatus(resp.StatusCode) {
 			s.discarded++
 			resp.Body.Close()
 			return nil, io.ErrUnexpectedEOF
@@ -602,7 +602,10 @@ func TestGatewayLoad(t *testing.T) {
 			t.Errorf("%d submissions unconfirmed in the required pass", pending)
 		}
 	}
-	for _, sample := range samples {
+	for i, sample := range samples {
+		if mode == "faults" && (i+1)%lossInterval == 0 && sample.receipt != "" && sample.discarded != 1 {
+			t.Errorf("missing reply loss for confirmed review %d", i+1)
+		}
 		for _, code := range sample.responses {
 			checkResponse(t, code)
 		}

@@ -33,23 +33,36 @@ func TestDurableFaultSchedule(t *testing.T) {
 	}
 }
 
+const lossInterval = 50
+
+// A restart can hide the original 201. The first reply we actually see
+// for the selected ID can be a 200 from a retry.
+func receiptStatus(code int) bool {
+	return code == http.StatusOK || code == http.StatusCreated
+}
+
+func (s *loadSender) dropReceipt(id string, status int) bool {
+	lost, selected := s.dropped[id]
+	if !selected || lost || !receiptStatus(status) {
+		return false
+	}
+	s.dropped[id] = true
+	return true
+}
+
 // Run the production watcher in process so the test can discard a reply
 // after the real gateway has committed. The watcher never sees the source.
 func (s *loadSender) watchLoss(t *testing.T, origin string, count int) {
 	tr := sender(t, s.dir)
 	s.dropped = make(map[string]bool)
-	for n := 50; n <= count; n += 50 {
+	for n := lossInterval; n <= count; n += lossInterval {
 		s.dropped[uuid(n)] = false
 	}
 	rt := roundTrip(func(req *http.Request) (*http.Response, error) {
 		resp, err := tr.RoundTrip(req)
-		if err == nil && resp.StatusCode == 201 {
-			key := req.Header.Get("Idempotency-Key")
-			if lost, ok := s.dropped[key]; ok && !lost {
-				s.dropped[key] = true
-				resp.Body.Close()
-				return nil, io.ErrUnexpectedEOF
-			}
+		if err == nil && s.dropReceipt(req.Header.Get("Idempotency-Key"), resp.StatusCode) {
+			resp.Body.Close()
+			return nil, io.ErrUnexpectedEOF
 		}
 		return resp, err
 	})
@@ -87,5 +100,17 @@ func TestDurableFaultStopJoinsWatcherOnce(t *testing.T) {
 	s.stop(t, true)
 	if stopped != 1 || s.stopWatch != nil {
 		t.Fatal("watcher lifetime", stopped)
+	}
+}
+
+func TestDurableFaultDropsFirstSuccessAfterRestart(t *testing.T) {
+	for _, status := range []int{200, 201} {
+		s := loadSender{dropped: map[string]bool{sampleID: false}}
+		if s.dropReceipt(uuid(90), status) || s.dropReceipt(sampleID, 503) {
+			t.Fatal("unexpected discard")
+		}
+		if !s.dropReceipt(sampleID, status) || s.dropReceipt(sampleID, 200) {
+			t.Fatal("discard exactly the first successful reply", status)
+		}
 	}
 }
