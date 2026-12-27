@@ -13,6 +13,15 @@ import (
 
 const producerRows = 64 * participants
 
+type producerDrill struct {
+	*service
+	identities []string
+	bodies     [][]byte
+	journal    string
+	queues     [participants]string
+	expired    bool
+}
+
 // Use real pipes, journal locks and process exits. A producer killed after
 // filling its window loses its output. Its replacement replays the same input.
 func (d *service) measureProducers(t *testing.T, identities []string, messages io.Reader, journal string) {
@@ -23,19 +32,37 @@ func (d *service) measureProducers(t *testing.T, identities []string, messages i
 	if len(bodies) != producerRows {
 		t.Fatal("unexpected source length", len(bodies))
 	}
+	// Keep the queues alive across both passes. Only a capacity or time
+	// limit can trigger recovery, and the first failure still fails the drill.
+	drill := producerDrill{service: d, identities: identities, bodies: bodies, journal: journal}
+	for peer := range drill.queues {
+		drill.queues[peer] = filepath.Join(t.TempDir(), "queue")
+	}
+	if !t.Run("delivery", drill.run) && drill.expired {
+		t.Run("recovery", drill.run)
+	}
+}
+
+func (d *producerDrill) run(t *testing.T) {
 	start := time.Now()
+	replay := d.expired
+	if replay {
+		d.responses = handlerLog{}
+		d.start(t)
+	}
 	defer func() {
 		d.stop(t, false)
 		if len(d.responses.ends) > 0 {
 			bins := map[int]map[string]int{}
 			d.responses.refusals(t, start, bins)
 			raw := d.responses.raw.String()
-			samples := handlerTimes(raw)
-			t.Log("handler responses", samples, "new receipts per commit", commitSizes(raw))
+			t.Log("handler responses", handlerTimes(raw), "new receipts per commit", commitSizes(raw))
 			t.Log("refusals by five-second interval", bins)
 		}
 	}()
-	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	ctx, cancel := context.WithDeadline(t.Context(), start.Add(90*time.Second))
+	initialized := false
+	bodies := d.bodies
 	type source struct {
 		drain    loadSender
 		producer *exec.Cmd
@@ -43,6 +70,7 @@ func (d *service) measureProducers(t *testing.T, identities []string, messages i
 	}
 	sources := make([]source, participants)
 	defer func() {
+		deadline := ctx.Err() == context.DeadlineExceeded
 		cancel()
 		exits := map[int]int{}
 		for i := range sources {
@@ -55,16 +83,19 @@ func (d *service) measureProducers(t *testing.T, identities []string, messages i
 			}
 		}
 		t.Log("producer exits after restart", exits)
+		d.expired = initialized && (deadline || exits[75] > 0)
 	}()
-	for peer, dir := range identities {
+	for peer, dir := range d.identities {
 		s := &sources[peer]
-		q := filepath.Join(t.TempDir(), "queue")
+		q := d.queues[peer]
 		cmd := func(args ...string) *exec.Cmd {
 			c := exec.CommandContext(ctx, d.binary, append([]string{"outbox"}, args...)...)
 			c.Env = []string{"GOMAXPROCS=1"}
 			return c
 		}
-		check(t, cmd("init", "-grouped", "-max-pending", "16", "-dir", q, "-to", "https://"+d.addr, "-identity", dir).Run())
+		if !replay {
+			check(t, cmd("init", "-grouped", "-max-pending", "16", "-dir", q, "-to", "https://"+d.addr, "-identity", dir).Run())
+		}
 		box, err := openBox(q)
 		check(t, err)
 		s.drain = loadSender{box: box, dir: dir, slow: true, plan: sourcePlan{Ceiling: 12, Start: 2}}
@@ -79,6 +110,9 @@ func (d *service) measureProducers(t *testing.T, identities []string, messages i
 			check(t, s.producer.Start())
 		}
 		launch()
+		if replay {
+			continue
+		}
 		waitPending(t, ctx, box, 4)
 		if peer%2 == 0 {
 			check(t, s.producer.Process.Kill())
@@ -88,9 +122,10 @@ func (d *service) measureProducers(t *testing.T, identities []string, messages i
 			launch()
 		}
 	}
+	initialized = true
 	t.Log("time to start drains", time.Since(start))
 	for i := range sources {
-		sources[i].drain.start(t, d)
+		sources[i].drain.start(t, d.service)
 		defer sources[i].drain.stop(t, true)
 	}
 	replies := make([]string, len(bodies))
@@ -132,7 +167,7 @@ func (d *service) measureProducers(t *testing.T, identities []string, messages i
 	check(t, ctx.Err())
 	elapsed := time.Since(start)
 	d.stop(t, false)
-	t.Log("producer restart", journal, elapsed, string(checkIndex(t, d.site, replies)))
+	t.Log("producer restart", d.journal, elapsed, string(checkIndex(t, d.site, replies)))
 }
 
 func waitPending(t *testing.T, ctx context.Context, box *outbox, want int) {
