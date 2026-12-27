@@ -1,0 +1,309 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/json"
+	"math"
+	"slices"
+	"testing"
+	"time"
+)
+
+// Keep all phases aligned by ID until after selecting the slowest 1%.
+// Waiting includes unsuccessful attempts, pacing and work ahead in the queue.
+func slowest(replies []time.Duration) []int {
+	order := make([]int, len(replies))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(i, j int) int { return cmp.Compare(replies[j], replies[i]) })
+	return order[:(len(order)+99)/100]
+}
+
+func tailBreakdown(dispatch, durable, replies, final []time.Duration, retried []bool) map[string]any {
+	tail := slowest(replies)
+	var sent, queue, processing, tries, overlap int
+	var totals [4]time.Duration
+	for _, i := range tail {
+		if retried[i] {
+			tries++
+		}
+		wait := replies[i] - durable[i] - final[i]
+		// The consumer can acquire the queue after unlock but before the
+		// producer is scheduled to read its clock. Preserve that uncertainty.
+		if wait < 0 {
+			overlap++
+		}
+		phases := [4]time.Duration{dispatch[i], durable[i] - dispatch[i], wait, final[i]}
+		for j, v := range phases {
+			totals[j] += v
+		}
+		switch {
+		case phases[2] > replies[i]/2:
+			queue++
+		case phases[3] > replies[i]/2:
+			processing++
+		case durable[i] > replies[i]/2:
+			sent++
+		}
+	}
+	mean := func(i int) float64 { return math.Round(float64(totals[i])/float64(len(tail))/1e4) / 100 }
+	return map[string]any{"count": len(tail), "retried": tries, "overlap": overlap,
+		"dispatch_mean_ms": mean(0), "enqueue_after_dispatch_mean_ms": mean(1), "post_enqueue_mean_ms": mean(2), "final_attempt_mean_ms": mean(3),
+		"mostly_enqueue": sent, "mostly_waiting": queue, "mostly_final_attempt": processing}
+}
+
+// Count each producer commit once, by completion time. Exclude group dwell.
+// This spans acquiring the queue lock, verifying the batch and syncing it.
+func enqueueWindows(senders []*loadSender, start time.Time) map[int64]map[string]any {
+	windows := make(map[int64][]time.Duration)
+	for _, s := range senders {
+		for _, op := range s.writes {
+			bucket := (op.End - start.UnixMicro()) / 5_000_000 * 5
+			windows[bucket] = append(windows[bucket], time.Duration(op.Elapsed)*time.Microsecond)
+		}
+	}
+	stats := make(map[int64]map[string]any)
+	for bucket, ds := range windows {
+		stats[bucket] = map[string]any{"count": len(ds), "p99_ms": percentile(ds, .99), "max_ms": slices.Max(ds).Milliseconds()}
+	}
+	return stats
+}
+
+// Split completed operations across five-second wall-clock windows. A
+// killed process can leave an unfinished operation with no sample.
+func phaseSummary(t *testing.T, senders []*loadSender, start time.Time, seconds int) map[string]any {
+	t.Helper()
+	res := map[string]any{}
+	outcomes := map[string]int{}
+	byPhase := map[string][]time.Duration{}
+	busy := map[string][]int64{}
+	for _, s := range senders {
+		for line := range bytes.Lines(s.timings.Bytes()) {
+			if !bytes.HasSuffix(line, []byte{'\n'}) {
+				continue
+			}
+			var point senderSample
+			check(t, json.Unmarshal(line, &point))
+			switch point.Phase {
+			case "scan", "persist", "read", "pace", "poll":
+			case "post":
+				switch point.Outcome {
+				case "confirmed", "unavailable", "overload", "unconfirmed", "other":
+					outcomes[point.Outcome]++
+				default:
+					t.Fatal("invalid post outcome")
+				}
+			default:
+				t.Fatal("unknown timing phase")
+			}
+			if point.Elapsed < 0 {
+				t.Fatal("invalid timing")
+			}
+			phase := point.Phase
+			byPhase[phase] = append(byPhase[phase], time.Duration(point.Elapsed)*time.Microsecond)
+			if busy[phase] == nil {
+				busy[phase] = make([]int64, (seconds+4)/5)
+			}
+			end := point.End - start.UnixMicro()
+			begin := max(int64(0), end-point.Elapsed)
+			for bucket := begin / 5000000; bucket < int64(len(busy[phase])) && begin < end; bucket++ {
+				until := min(end, (bucket+1)*5000000)
+				busy[phase][bucket] += until - begin
+				begin = until
+			}
+		}
+	}
+	if len(byPhase) != 6 {
+		t.Fatal("missing sender telemetry")
+	}
+	for phase, ds := range byPhase {
+		utilization := make([]float64, len(busy[phase]))
+		for i, us := range busy[phase] {
+			utilization[i] = math.Round(float64(us)*1e4/(5e6*float64(len(senders)))) / 100
+		}
+		res[phase] = map[string]any{"count": len(ds), "p99_ms": percentile(ds, .99), "max_ms": slices.Max(ds).Milliseconds(), "percent_5s": utilization}
+	}
+	res["post"].(map[string]any)["outcomes"] = outcomes
+	return res
+}
+
+func TestEnqueueWindowsCountCommitsAndExcludeDwell(t *testing.T) {
+	s := &loadSender{writes: []phaseSample{
+		{"enqueue", 6_000_000, 1_500_000}, {"enqueue", 5_999_999, 100_000}, {"enqueue", 9_000_000, 20_000},
+	}}
+	w := enqueueWindows([]*loadSender{s}, time.Unix(1, 0))
+	if len(w) != 2 || w[0]["count"] != 1 || w[0]["max_ms"] != int64(100) || w[5]["count"] != 2 || w[5]["p99_ms"] != float64(1500) {
+		t.Fatal(w)
+	}
+}
+
+func TestSenderTimingsCrossWindowEdges(t *testing.T) {
+	s := new(loadSender)
+	enc := json.NewEncoder(&s.timings)
+	for _, phase := range []string{"scan", "read", "persist", "poll", "pace"} {
+		check(t, enc.Encode(phaseSample{phase, 100, 10}))
+	}
+	check(t, enc.Encode(senderSample{phaseSample{"post", 6_000_000, 1_500_000}, "unconfirmed"}))
+	s.timings.WriteString("{\"phase\":")
+	got := phaseSummary(t, []*loadSender{s}, time.Unix(0, 0), 10)
+	post := got["post"].(map[string]any)
+	if !slices.Equal(post["percent_5s"].([]float64), []float64{10, 20}) || post["count"] != 1 || post["outcomes"].(map[string]int)["unconfirmed"] != 1 {
+		t.Fatal(post)
+	}
+}
+
+func TestPercentilePreservesReviewOrder(t *testing.T) {
+	values := []time.Duration{5 * time.Millisecond, time.Millisecond, 3 * time.Millisecond}
+	before := slices.Clone(values)
+	if percentile(values[:2], .5) != 1 || percentile(values, .99) != 5 || !slices.Equal(values, before) {
+		t.Fatal("window percentiles must keep review indices intact")
+	}
+}
+
+func TestTailUsesMatchedSamples(t *testing.T) {
+	d := []time.Duration{time.Millisecond, 2 * time.Millisecond}
+	a := []time.Duration{9 * time.Millisecond, 5 * time.Millisecond}
+	r := []time.Duration{12 * time.Millisecond, 30 * time.Millisecond}
+	f := []time.Duration{2 * time.Millisecond, 3 * time.Millisecond}
+	got := tailBreakdown(d, a, r, f, []bool{false, true})
+	if got["count"] != 1 || got["retried"] != 1 || got["post_enqueue_mean_ms"] != 22.0 || got["mostly_waiting"] != 1 || r[0] != 12*time.Millisecond {
+		t.Fatal(got)
+	}
+}
+
+// Use only arrivals strictly inside the measured blackout. The event log
+// truncates milliseconds. Round isolation up and promotion down so that the
+// lower bound cannot include a review which was already in flight.
+func outageBreakdown(t *testing.T, events []map[string]any, rate int, replies []time.Duration, retried []bool) map[string]any {
+	t.Helper()
+	var isolated, fenced, promoted time.Duration
+	for _, event := range events {
+		switch event["action"] {
+		case "isolate":
+			isolated = time.Duration(event["end_ms"].(int64)+1) * time.Millisecond
+		case "fence":
+			fenced = time.Duration(event["end_ms"].(int64)) * time.Millisecond
+		case "promote":
+			promoted = time.Duration(event["start_ms"].(int64)) * time.Millisecond
+		}
+	}
+	if isolated <= 0 || fenced <= isolated || promoted < fenced {
+		t.Fatal("invalid isolation timeline")
+	}
+	floor := make([]time.Duration, len(replies))
+	var after []time.Duration
+	var retries int
+	for i, elapsed := range replies {
+		due := time.Duration(i) * time.Second / time.Duration(rate)
+		if due < isolated || due >= promoted {
+			continue
+		}
+		floor[i] = promoted - due
+		if elapsed < floor[i] {
+			t.Fatal("reply for a new ID during isolation")
+		}
+		after = append(after, elapsed-floor[i])
+		if retried[i] {
+			retries++
+		}
+	}
+	if len(after) == 0 {
+		t.Fatal("no scheduled arrivals during isolation")
+	}
+	return map[string]any{
+		"arrivals": len(after), "retried": retries, "floor_p99_ms": percentile(floor, .99),
+		"slowest":                blackoutOverlap(rate, replies, isolated, fenced, promoted),
+		"fenced_to_promotion_ms": (promoted - fenced).Milliseconds(),
+		"first_ms":               slices.Min(after).Milliseconds(), "p50_ms": percentile(after, .5),
+		"p99_ms": percentile(after, .99), "last_ms": slices.Max(after).Milliseconds(),
+	}
+}
+
+func TestOutageFloorUsesTheWholeSchedule(t *testing.T) {
+	events := []map[string]any{
+		{"action": "isolate", "end_ms": int64(999)},
+		{"action": "fence", "end_ms": int64(1500)},
+		{"action": "promote", "start_ms": int64(2000)},
+	}
+	replies := make([]time.Duration, 200)
+	retries := make([]bool, 200)
+	for i := 50; i < 100; i++ {
+		replies[i] = time.Duration(100-i)*20*time.Millisecond + 37*time.Millisecond
+	}
+	retries[49], retries[50], retries[100] = true, true, true
+	r := outageBreakdown(t, events, 50, replies, retries)
+	if r["floor_p99_ms"] != 960.0 || r["arrivals"] != 50 || r["p99_ms"] != 37.0 || r["retried"] != 1 {
+		t.Fatal(r)
+	}
+}
+
+// Split each slow receipt at the observed intervention boundaries. Some
+// requests start before isolation. Others can arrive after the promotion.
+// Mixing separate percentiles would not describe any particular receipt.
+func blackoutOverlap(rate int, replies []time.Duration, isolated, fenced, promoted time.Duration) map[string]float64 {
+	tail := slowest(replies)
+	var totals [4]time.Duration
+	for _, i := range tail {
+		start := time.Duration(i) * time.Second / time.Duration(rate)
+		end := start + replies[i]
+		for j, boundary := range []time.Duration{isolated, fenced, promoted, end} {
+			cut := max(start, min(end, boundary))
+			totals[j] += cut - start
+			start = cut
+		}
+	}
+	result := map[string]float64{}
+	for j, key := range []string{"before_isolation_mean_ms", "to_fence_mean_ms", "to_promotion_mean_ms", "after_promotion_start_mean_ms"} {
+		result[key] = math.Round(float64(totals[j])/float64(len(tail))/1e4) / 100
+	}
+	return result
+}
+
+func TestBlackoutOverlapKeepsTheSameTail(t *testing.T) {
+	replies := make([]time.Duration, 200)
+	replies[1] = 7 * time.Second
+	replies[6] = 6 * time.Second
+	r := blackoutOverlap(1, replies, 2*time.Second, 3*time.Second, 5*time.Second)
+	if r["before_isolation_mean_ms"] != 500 || r["to_fence_mean_ms"] != 500 || r["to_promotion_mean_ms"] != 1000 || r["after_promotion_start_mean_ms"] != 4500 {
+		t.Fatal(r)
+	}
+}
+
+// Follow the same review through both sides of admission. A delayed producer
+// can leave input upstream even while the durable outbox remains small.
+func backlogReport(p stage, limit int, senders []*loadSender, durable, replies []time.Duration) map[string]any {
+	var deferred, full, overlap int
+	for _, s := range senders {
+		deferred += s.deferred
+		full += s.full
+	}
+	after := make([]time.Duration, len(replies))
+	for i := range replies {
+		// The lock can pass to a consumer before the producer samples its clock.
+		if replies[i] < durable[i] {
+			overlap++
+		}
+		after[i] = max(0, replies[i]-durable[i])
+	}
+	due := make([]time.Duration, len(replies))
+	peak := func(a, b []time.Duration) int { return slices.Max(awaitingReceipts(p, a, b)) }
+	return map[string]any{
+		"per_outbox": limit, "total_limit": limit * len(senders),
+		"peak_upstream_1s": peak(due, durable), "peak_accepted_1s": peak(durable, replies),
+		"peak_outstanding_1s": peak(due, replies),
+		"deferred_reviews":    deferred, "full_attempts": full,
+		"after_enqueue_p99_ms": percentile(after, .99), "clock_overlap": overlap,
+	}
+}
+
+func TestBacklogSeparatesDelayedAdmissionFromQueuedWork(t *testing.T) {
+	d := time.Second
+	senders := []*loadSender{{full: 3, deferred: 2}, {}}
+	p := stage{"pressure", 5, 1}
+	got := backlogReport(p, 8, senders, []time.Duration{2 * d, d, 0}, []time.Duration{4 * d, 3 * d, d})
+	if got["peak_upstream_1s"] != 2 || got["peak_accepted_1s"] != 3 || got["peak_outstanding_1s"] != 3 || got["after_enqueue_p99_ms"] != 2000.0 || got["total_limit"] != 16 || got["deferred_reviews"] != 2 || got["full_attempts"] != 3 {
+		t.Fatal(got)
+	}
+}
