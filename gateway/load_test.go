@@ -116,6 +116,9 @@ func (d *service) start(t *testing.T) {
 	if groups {
 		cmd.Args = append(cmd.Args, "-commit-groups")
 	}
+	if dwell := os.Getenv("LOAD_COMMIT_WAIT"); dwell != "" {
+		cmd.Args = append(cmd.Args, "-commit-wait", dwell)
+	}
 	if loadAdaptive(t) {
 		cmd.Args = append(cmd.Args, "-adaptive-admission")
 	}

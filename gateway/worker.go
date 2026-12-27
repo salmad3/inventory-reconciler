@@ -52,12 +52,14 @@ func (w worker) probe(ctx context.Context) bool {
 // Admission bounds all in-flight leases. Each lease owns both ends of the
 // request/reply exchange until a complete, correctly numbered answer arrives.
 type workerPool struct {
-	mu      sync.Mutex
-	idle    []*process
-	writer  chan struct{}
-	closed  bool
-	busy    bool
-	waiting []*delivery
+	mu        sync.Mutex
+	idle      []*process
+	writer    chan struct{}
+	closed    bool
+	busy      bool
+	waiting   []*delivery
+	groupWait time.Duration
+	wakeup    chan struct{}
 }
 
 type process struct {

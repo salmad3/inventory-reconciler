@@ -220,3 +220,85 @@ func TestCommitWorkerStallSeparatesQueueTimeouts(t *testing.T) {
 		t.Fatal("failed to recover after worker stall")
 	}
 }
+
+func TestCommitWaitSettings(t *testing.T) {
+	for _, tc := range []struct {
+		group         bool
+		admit, gather time.Duration
+		valid         bool
+	}{
+		{false, 250 * time.Millisecond, 0, true},
+		{false, time.Second, 0, false},
+		{false, 0, time.Millisecond, false},
+		{true, 2 * time.Second, 25 * time.Millisecond, true},
+		{true, 2*time.Second + 1, 0, false},
+		{true, time.Second, 25*time.Millisecond + 1, false},
+		{true, -1, 0, false},
+		{true, 0, -1, false},
+	} {
+		if validWaits(tc.group, tc.admit, tc.gather) != tc.valid {
+			t.Errorf("unexpected wait setting %+v", tc)
+		}
+	}
+}
+
+func TestCommitWindowDoesNotRestartOrHoldFullGroup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := &workerPool{groupWait: 10 * time.Millisecond, busy: true}
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		queue := func() {
+			go pool.enqueue(worker{}, &delivery{ctx: ctx, body: []byte("a")})
+			synctest.Wait()
+		}
+		queue()
+		ready := make(chan time.Duration, 1)
+		begin := func() {
+			start := time.Now()
+			go func() {
+				pool.gather()
+				ready <- time.Since(start)
+			}()
+			synctest.Wait()
+		}
+		begin()
+		time.Sleep(8 * time.Millisecond)
+		queue()
+		if elapsed := <-ready; elapsed != pool.groupWait {
+			t.Fatal("restarted wait", elapsed)
+		}
+		begin()
+		time.Sleep(time.Millisecond)
+		for range maxWorkers - 2 {
+			queue()
+		}
+		if elapsed := <-ready; elapsed != time.Millisecond {
+			t.Fatal("did not wake on full group", elapsed)
+		}
+		stop()
+		synctest.Wait()
+		if len(pool.waiting) != 0 {
+			t.Fatal("canceled calls stayed queued")
+		}
+		begin()
+		if elapsed := <-ready; elapsed != 0 {
+			t.Fatal("empty group waited")
+		}
+	})
+}
+
+func TestCommitWindowSkipsTightDeadlinesAndSplitGroups(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithTimeout(t.Context(), time.Millisecond)
+		defer stop()
+		r := &delivery{ctx: t.Context(), body: make([]byte, maxBody)}
+		for _, jobs := range [][]*delivery{{{ctx: ctx}}, {r}, {r, r}} {
+			pool := workerPool{groupWait: 10 * time.Millisecond, waiting: jobs}
+			start := time.Now()
+			pool.gather()
+			if time.Since(start) != 0 {
+				t.Fatal("delayed urgent or full group")
+			}
+		}
+	})
+}

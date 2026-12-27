@@ -17,6 +17,16 @@ import (
 	"time"
 )
 
+func validWaits(grouped bool, admission, gather time.Duration) bool {
+	if admission < 0 || gather < 0 {
+		return false
+	}
+	if grouped {
+		return admission <= 2*time.Second && gather <= 25*time.Millisecond
+	}
+	return admission <= 250*time.Millisecond && gather == 0
+}
+
 func serve(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	identity := fs.String("identity", "", "private server identity directory")
@@ -25,7 +35,8 @@ func serve(ctx context.Context, args []string) error {
 	groups := fs.Bool("commit-groups", false, "commit waiting reviews together using one receiver worker")
 	adaptive := fs.Bool("adaptive-admission", false, "adjust worker concurrency in response to slow delivery commits")
 	storage := fs.Duration("storage-wait", storageWait, "maximum wait for a recovering store (positive, up to 9s)")
-	wait := fs.Duration("admission-wait", 0, "maximum wait for a worker slot (up to 250ms)")
+	wait := fs.Duration("admission-wait", 0, "maximum wait for a worker slot (250ms or 2s with -commit-groups)")
+	gather := fs.Duration("commit-wait", 0, "maximum wait to fill a commit group (up to 25ms)")
 	warm := fs.Int("warm-workers", 0, "initialize up to eight workers before accepting requests")
 	listen := fs.String("listen", "127.0.0.1:8443", "private IP address and port")
 	if err := fs.Parse(args); err != nil {
@@ -41,13 +52,14 @@ func serve(ctx context.Context, args []string) error {
 	if !validStorageWait(*storage) {
 		return errors.New("invalid storage wait")
 	}
-	if *wait < 0 || *wait > 250*time.Millisecond {
-		return errors.New("invalid admission wait")
+	if !validWaits(*groups, *wait, *gather) {
+		return errors.New("invalid admission or commit wait")
 	}
 	if *groups && *warm > 1 {
 		return errors.New("group commits use at most one warm worker")
 	}
 	g := &gateway{keys: new(identities), backend: worker{python: *python, state: *state, groups: *groups}, admissionWait: *wait, storageWait: *storage}
+	g.pool.groupWait = *gather
 	g.slots.adaptive = *adaptive
 	if err := g.keys.reload(*identity); err != nil {
 		return err

@@ -536,6 +536,11 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 	report["storage_wait_ms"] = wait.Milliseconds()
 	report["adaptive"] = loadAdaptive(t)
 	report["receiver_groups"] = os.Getenv("LOAD_COMMIT_GROUPS") == "1"
+	if dwell := os.Getenv("LOAD_COMMIT_WAIT"); dwell != "" {
+		v, err := time.ParseDuration(dwell)
+		check(t, err)
+		report["receiver_wait_us"] = v.Microseconds()
+	}
 	backlog := backlogReport(p, limit, senders, duration, latencies)
 	bound := limit
 	if plan.Window > 0 {

@@ -14,8 +14,8 @@ type delivery struct {
 	done    chan decision
 }
 
-// Only admitted calls can queue here. Never wait to fill a group. A single
-// worker takes the oldest contiguous prefix that fits the pipe's byte limit.
+// Only admitted calls queue here. A single worker takes the oldest
+// contiguous prefix that fits the pipe's byte limit.
 func commitPrefix(waiting []*delivery) int {
 	// The shared lease expires at the earliest deadline. Limit how much
 	// time a caller can lose to its neighbors, in either arrival order.
@@ -52,6 +52,7 @@ func (pool *workerPool) enqueue(w worker, r *delivery) decision {
 	r.done = make(chan decision, 1)
 	pool.mu.Lock()
 	pool.waiting = append(pool.waiting, r)
+	pool.notify()
 	if !pool.busy {
 		pool.busy = true
 		go pool.drainGroups(w)
@@ -65,6 +66,7 @@ func (pool *workerPool) enqueue(w worker, r *delivery) decision {
 		i := slices.Index(pool.waiting, r)
 		if i >= 0 {
 			pool.waiting = slices.Delete(pool.waiting, i, i+1)
+			pool.notify()
 		}
 		pool.mu.Unlock()
 		// Once dispatched, retain the admission slot until the worker finishes.
@@ -79,8 +81,55 @@ func (pool *workerPool) enqueue(w worker, r *delivery) decision {
 	}
 }
 
+// Only the draining goroutine waits for a change. A single wakeup covers
+// all arrivals and cancellations until it rechecks the queue under mu.
+func (pool *workerPool) notify() {
+	if pool.wakeup != nil {
+		close(pool.wakeup)
+		pool.wakeup = nil
+	}
+}
+
+// Let callers taking over released slots join the next disk write. A
+// single deadline covers the whole group, even if a queued caller leaves.
+func (pool *workerPool) gather() {
+	if pool.groupWait == 0 {
+		return
+	}
+	end := time.Now().Add(pool.groupWait)
+	timer := time.NewTimer(time.Until(end))
+	defer timer.Stop()
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	for len(pool.waiting) > 0 && len(pool.waiting) < maxWorkers && time.Now().Before(end) {
+		if commitPrefix(pool.waiting) != len(pool.waiting) {
+			return
+		}
+		total := 0
+		for _, r := range pool.waiting {
+			total += len(r.body)
+			if deadline, ok := r.ctx.Deadline(); ok && !deadline.After(end) {
+				return
+			}
+		}
+		if total >= maxBody {
+			return
+		}
+		changed := make(chan struct{})
+		pool.wakeup = changed
+		pool.mu.Unlock()
+		select {
+		case <-timer.C:
+		case <-changed:
+		}
+		pool.mu.Lock()
+		pool.wakeup = nil
+	}
+}
+
 func (pool *workerPool) drainGroups(w worker) {
 	for {
+		pool.gather()
 		pool.mu.Lock()
 		if len(pool.waiting) == 0 {
 			pool.busy = false
