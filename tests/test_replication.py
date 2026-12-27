@@ -462,6 +462,26 @@ class Streaming(TestCase):
                         self.assertTrue(all(d.is_dir() for d in lab.storage.values()))
                     self.assertEqual(list(Path(parent).iterdir()), [])
 
+    def test_split_rejects_duplicate_volume_before_creating_a_node(self):
+        with TemporaryDirectory() as parent, ExitStack() as stack:
+            lab = Lab(Path(parent))
+            lab.root = Mock()
+            lab.root.stat.return_value.st_dev = -1
+            other = Path(parent) / "other"
+            other.mkdir(mode=0o700)
+            with (
+                patch.dict(
+                    os.environ,
+                    LAB_STORAGE="split",
+                    LAB_STORAGE_ROOT=parent,
+                    LAB_STANDBY_ROOT=str(other),
+                ),
+                self.assertRaisesRegex(ValueError, "separate filesystem"),
+            ):
+                lab.redirect(stack)
+            self.assertEqual(lab.storage, {})
+            self.assertEqual(list(Path(parent).iterdir()), [other])
+
     def test_staging_rejects_a_shared_filesystem(self):
         with TemporaryDirectory() as parent, ExitStack() as stack:
             lab = Lab(Path(parent))

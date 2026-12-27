@@ -261,6 +261,8 @@ class Lab:
         mode = os.environ.get("LAB_STORAGE", "")
         if mode in ("", "senders"):
             return
+        # The cascading node stays on the default filesystem in split
+        # mode. After promotion it must still be separate from bravo.
         nodes = {
             "bootstrap": ("bootstrap",),
             "writer": ("alpha",),
@@ -269,24 +271,33 @@ class Lab:
             "followers": ("bravo", "charlie"),
             "database": NODES,
             "all": NODES,
+            "split": ("alpha",),
+            "split-all": ("alpha",),
         }.get(mode)
         if nodes is None:
             raise ValueError("unknown storage selection")
-        base = Path(os.environ["LAB_STORAGE_ROOT"])
-        st = base.lstat()
-        if (
-            not base.is_absolute()
-            or not stat.S_ISDIR(st.st_mode)
-            or st.st_uid != os.geteuid()
-            or st.st_mode & 0o077
-            or st.st_dev == self.root.stat().st_dev
-        ):
-            raise ValueError("provide a private parent on a separate filesystem")
-        for name in nodes:
-            folder = temporary.enter_context(
-                tempfile.TemporaryDirectory(prefix="inv-" + name + "-", dir=base)
-            )
-            self.storage[name] = Path(folder)
+        roots = [(Path(os.environ["LAB_STORAGE_ROOT"]), nodes)]
+        if mode in ("split", "split-all"):
+            roots.append((Path(os.environ["LAB_STANDBY_ROOT"]), ("bravo",)))
+        # Validate all destinations before creating any node.
+        devices = {self.root.stat().st_dev}
+        for base, _ in roots:
+            st = base.lstat()
+            if (
+                not base.is_absolute()
+                or not stat.S_ISDIR(st.st_mode)
+                or st.st_uid != os.geteuid()
+                or st.st_mode & 0o077
+                or st.st_dev in devices
+            ):
+                raise ValueError("provide a private parent on a separate filesystem")
+            devices.add(st.st_dev)
+        for base, names in roots:
+            for name in names:
+                folder = temporary.enter_context(
+                    tempfile.TemporaryDirectory(prefix="inv-" + name + "-", dir=base)
+                )
+                self.storage[name] = Path(folder)
 
     @staticmethod
     def initialize(command, root, timeout):

@@ -18,6 +18,10 @@ func TestLoadStoragePlacement(t *testing.T) {
 		{"all", "producers", "delete", true, true, true},
 		{"candidate", "pressure", "replicated", false, false, true},
 		{"pair", "cutover", "replicated", false, false, true},
+		{"split", "pressure-long", "replicated", false, false, true},
+		{"split-all", "cutover", "replicated", false, true, true},
+		{"split-all", "outbox", "wal", false, false, false},
+		{"split", "faults", "persist", false, false, false},
 		{"candidate", "pressure", "wal", false, false, false},
 		{"pair", "outbox", "", false, false, false},
 		{"writer", "pressure", "replicated", false, false, true},
@@ -56,9 +60,9 @@ func placement(mode, profile, journal string) (writer, senders bool, err error) 
 	}
 	if journal == "replicated" {
 		switch mode {
-		case "bootstrap", "writer", "candidate", "pair", "followers", "database":
+		case "bootstrap", "writer", "candidate", "pair", "followers", "database", "split":
 			return false, false, nil
-		case "senders", "all":
+		case "senders", "all", "split-all":
 			return false, true, nil
 		}
 	}
@@ -78,7 +82,7 @@ func placement(mode, profile, journal string) (writer, senders bool, err error) 
 
 func checkVolume(root, alt string) error {
 	if !filepath.IsAbs(alt) || !private(alt, true) {
-		return errors.New("LAB_STORAGE_ROOT must be an absolute private directory")
+		return errors.New("storage root must be an absolute private directory")
 	}
 	a, err := os.Stat(root)
 	if err != nil {
@@ -107,6 +111,18 @@ func loadPaths(t *testing.T, profile string) loadStorage {
 	check(t, err)
 	alt := os.Getenv("LAB_STORAGE_ROOT")
 	check(t, checkVolume(paths.source, alt))
+	if mode == "split" || mode == "split-all" {
+		standby := os.Getenv("LAB_STANDBY_ROOT")
+		check(t, checkVolume(paths.source, standby))
+		check(t, checkVolume(alt, standby))
+		if senders {
+			queues := os.Getenv("LAB_SENDER_ROOT")
+			for _, root := range []string{paths.source, alt, standby} {
+				check(t, checkVolume(root, queues))
+			}
+			alt = queues
+		}
+	}
 	paths.volume = mode
 	fresh := func(prefix string) string {
 		dir, err := os.MkdirTemp(alt, prefix)
