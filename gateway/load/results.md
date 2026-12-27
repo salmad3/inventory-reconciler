@@ -1,6 +1,6 @@
 # Delivery under contention
 
-Keep each review at its source until the sender confirms a durable enqueue. Four pending entries per sender capped the combined queue at 64. In the [slowest rollback run](#delayed-commits), another 928 scheduled reviews waited at their sources. The receiver eventually confirmed all 1,120.
+Keep each review at its source until the sender confirms a durable enqueue. With a window of four per sender, the combined outboxes held at most 64 pending reviews. In one [delayed rollback run](#delayed-commits), another 928 scheduled reviews waited at their sources. The receiver eventually confirmed all 1,120.
 
 ## Shared storage
 
@@ -29,7 +29,7 @@ Each workload used its own primary and two replicas with 128 MiB of shared buffe
 
 In A, waiting up to 20 ms increased the average number of new receipts per logged commit from 2.12 to 3.15. Receipt p99 rose too. Start with immediate dispatch and compare [completion rates](README.md#read-the-timing-report) before increasing the wait.
 
-In B, the revised worker on shared storage fell behind within the first 30 seconds. Senders confirmed 1,010 of 1,440 scheduled reviews. In the last 20 seconds of arrivals, 960 more came due and only 65 finished. All three workloads then went five seconds without a confirmation. The slowest 72 reviews on the revised worker waited an average of 110.21 seconds before dispatch. Their journals recorded no retries.
+In B, the revised worker on shared storage fell behind within the first 30 seconds. Senders confirmed 1,010 of 1,440 scheduled reviews. In the last 20 seconds of arrivals, 960 more came due and only 65 finished. All three workloads then went five seconds without a confirmation. The slowest 72 reviews on the revised worker waited an average of 110.21 seconds before dispatch, then 1.61 seconds for durable enqueue. Their final HTTP attempts averaged 0.36 seconds. Their journals recorded no retries. At the peak, 3,761 reviews were still upstream of durable enqueue. The outboxes held at most 64.
 
 Moving just the primary to a volatile memory volume left the sender journals and both standbys on the shared disk. During the first 120 seconds, the sampler saw active sessions waiting for file growth 869 times on the shared primary and twice on the memory volume. Over roughly 1,980 samples per primary, the sampler saw sessions waiting for the standby 648 and 1,361 times respectively. A long wait can appear in many samples.
 
@@ -44,6 +44,29 @@ A separate 60-second test ran three copies of the revised worker alongside the f
 | Primary and both standbys | 230 | 114 | 2.29 s |
 
 Each workload verified all 2,880 receipts. Moving the databases helped most during this stall. The memory volume cannot survive a power failure. Repeat the comparison on independent durable disks before using these numbers to plan capacity.
+
+### Synchronous replication
+
+Two more trials repeated the 150-second schedule alongside a [cutover drill](#failover). Each row had its own cluster and 16 independent source cursors. The sender journals stayed on the shared disk. Within each trial the workloads started together. All six verified their 7,200 receipts against the replica.
+
+| Trial | Database files in memory | Confirmed by 120 s | Peak outstanding | Receipt p99 |
+| --- | --- | ---: | ---: | ---: |
+| C | None | 4,460 | 1,711 | 52.98 s |
+| C | Both standbys | 5,229 | 870 | 35.26 s |
+| C | All three nodes | 5,712 | 140 | 2.74 s |
+| D | None | 3,317 | 2,860 | 70.32 s |
+| D | Synchronous standby | 4,048 | 1,713 | 48.07 s |
+| D | Primary and synchronous standby | 5,713 | 223 | 4.96 s |
+
+In D, moving the synchronous standby alone reduced observations of sessions waiting for replication from 996 to 15 over the first 120 seconds. The primary still recorded 1,631 observations of sessions waiting for files to grow. With both nodes in memory and the cascading standby still on disk, the sampler recorded 24 replication waits and no file growth waits. Each primary had about 2,250 samples. Repeated observations can cover the same wait.
+
+At second 150 on shared storage, 2,752 of the 2,860 reviews without a reply still awaited dispatch. The oldest had waited 69.02 seconds. With the synchronous pair in memory, the oldest wait across all five-second samples was 4.19 seconds. Check the [source age](README.md#read-the-timing-report) alongside the durable queue size before adding capacity. A larger queue can move the same wait downstream.
+
+### One slow sender
+
+With the databases in memory, one sender could start just one attempt per second for 30 seconds. It confirmed 29 reviews during that period in each run. The other 15 senders had 1,350 reviews due. With a single reader they confirmed 540 by second 30. With [separate cursors](README.md#source-isolation-and-delivery-capacity) they confirmed 1,279. Receipt p99 for those 15 senders fell from 18.29 to 1.69 seconds across the full minute. Both runs verified all 2,880 receipts.
+
+When both gateways lost the writer, all senders had to wait. In two concurrent 45-second cutovers on disk, p99 was 19.77 seconds with a shared reader and 20.41 seconds with separate cursors. Both runs verified all 2,160 receipts. Use independent cursors to keep a blocked producer from stalling its peers. When all producers fall behind, check database capacity.
 
 ## Producer restarts
 
@@ -113,7 +136,13 @@ Four [outbox drills](README.md#sqlite-storage) reused their rollback journals wi
 
 All eight runs verified 1,120 receipts each, including 22 lost replies. Under contention, moving the receiver cut the mean wait for dispatch among the slowest 12 reviews from 23.40 to 14.81 seconds. Moving only the queues left the receiver competing for disk writes. The memory volume was volatile. Repeat on independent durable storage before sizing a deployment.
 
+During [trial D](#synchronous-replication), all four outboxes recovered the 22 dropped replies and confirmed all 1,120 reviews each. Receipt p99 reached 84.74 seconds on shared storage and 93.27 seconds with only the sender journals in memory. Moving the receiver alone gave 19.88 seconds. Moving both gave 7.28 seconds.
+
 ### Direct submissions
+
+During trial D, the direct client on shared storage received 450 of 1,120 confirmations. The client shed 438 and exhausted its retries for 232. Replay found 10 receipts and created 660. The paced run on shared storage stopped at a locked SQLite index during the audit. Its receipt count remains unknown.
+
+A [regression test](../../tests/test_receiver.py) exposed a separate failure when an interrupted writer left a rollback journal. The audit now runs the receiver’s startup check before opening a read-only connection for the full integrity check. A later paced run confirmed all 1,120. The direct run alongside it needed replay for nine.
 
 In the direct drill alongside the 51.45-second outbox run, 612 of 1,120 submissions returned receipts. The client skipped 354 arrivals at its limit of 256 active submissions. Another 154 exhausted six attempts each. The receiver had already committed six of those. Replaying the 508 original IDs and bytes recovered those six receipts and created 502 in 121.25 seconds. The first pass failed. The direct control with the default rollback journal failed to acquire the test lock, so it provides no comparison.
 
@@ -145,7 +174,13 @@ The completed five-minute PostgreSQL runs below allowed nine seconds for storage
 
 The gateways logged four 503s during the direct submission trials and five during the storage test. Senders saw two and three respectively. Count unique receipts when checking delivery, since a client can disconnect before the response arrives. In the storage test, 126 of the slowest 144 reviews spent most of their time between durable enqueue and the final attempt.
 
-A cutover during [trial B](#replicated-writes) stopped before promotion. The lab could not confirm within 15 seconds that the standby had replayed all received log records. The log omitted the gap in bytes, so we could not determine why replay went unverified. The lab now reports the first and last observed gaps and the replay state when this check times out. A separate test exceeded its 35-second budget while unpacking the primary. Both deadlines remain in force. On a separate run, all 100 database suite tests passed and the checksum scan found no errors.
+A cutover during [trial B](#replicated-writes) stopped before promotion. The lab could not confirm within 15 seconds that the standby had replayed all received log records. The log omitted the gap in bytes, so we could not determine why replay went unverified. The database suite also hit its 35-second limit during primary setup, once while unpacking a catalog and again during `initdb` under contention in D. Both deadlines remain in force. With less competing work, all 104 tests passed and the database checksum scan found no errors.
+
+In C, the original sender confirmed 2,780 reviews before promotion. The candidate held 2,785. All 14,400 receipts eventually matched, but p99 reached 135.03 seconds. With 6,457 reviews outstanding at the peak, the backlog alone put the minimum possible p99 at 131.50 seconds.
+
+In D, the [promotion check](../recovery.md#how-the-local-fence-works) refused to proceed. The standby had disconnected and replay was enabled. The first and last of 285 samples over 15 seconds both showed a gap of 2,016 bytes. The replay position never changed. A [separate test](../../tests/test_replication.py) reproduced a persistent gap by interrupting a single log record in transit. The samples cannot establish whether a partial record caused the gap in D. Keep the writer fenced and the candidate in recovery until the gap is resolved.
+
+A fresh five-minute run kept D’s source settings and the same promotion checks. The standby held all 4,974 confirmed receipts. The fence blocked four restart attempts, and all 14,400 receipts matched after recovery. Senders saw 125 HTTP 429s and four HTTP 503s. Receipt p99 was 10.40 seconds. The three sustained PostgreSQL workloads from D were absent, so this run cannot establish recovery time under the same contention.
 
 ## Reproduction
 
@@ -162,7 +197,11 @@ LOAD_PYTHON="$PWD/.venv/bin/python" GOMAXPROCS=4 \
   make gateway-load PROFILE=pressure-long PYTHON=python3.12
 ```
 
-The second command exercises producer restarts. Repeat with `LOAD_JOURNAL=delete` and `LOAD_JOURNAL=persist` to compare rollback journals on fresh stores.
+For C and D, run three copies of the first command with `LAB_BUFFER_MB=128` and `LOAD_COMMIT_WAIT=0ms`. Both trials used `LAB_STORAGE=bootstrap` for the shared control. At `945365a`, the other two workloads in C used `followers` and `database`. For D, use `candidate` and `pair` with the watcher that rescans a refilled queue immediately. Compare placements within each trial because the host load also changed.
+
+Start a [cutover](README.md#isolate-a-running-writer) alongside each set with `LOAD_COMMIT_GROUPS=1`, `LOAD_WARM=1`, `LOAD_COMMIT_WAIT=5ms` and `LOAD_STORAGE_WAIT=9s`. Leave the pressure rate settings unset for the cutover. C used a shared reader and the default 16 slots per sender. D used independent readers and a four-entry window. Start the SQLite drills 32 seconds later with 175 ms of added write delay. At second 90, run the producer restarts with journal reuse and ordinary storage timing. D also overlapped the database suite from second 124.
+
+The next command exercises producer restarts. Repeat with `LOAD_JOURNAL=delete` and `LOAD_JOURNAL=persist` to compare rollback journals on fresh stores.
 
 ```sh
 LOAD_WARM=1 LOAD_COMMIT_GROUPS=1 LOAD_JOURNAL=wal \
