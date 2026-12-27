@@ -230,6 +230,7 @@ type failoverLab struct {
 	prePromotion    int
 	blockedStarts   int
 	partitionChecks map[string]int
+	walSync         string
 	bufferMB        int
 	primarySetupMS  int
 	linkTimeouts    int
@@ -285,11 +286,13 @@ func (l *failoverLab) change(t *testing.T, command string) (json.RawMessage, int
 		PrimarySetupMS  int            `json:"primary_setup_ms"`
 		LinkTimeouts    int            `json:"link_timeouts"`
 		BufferMB        int            `json:"buffer_mb"`
+		WALSync         string         `json:"wal_sync_method"`
 	}
 	check(t, l.output.Decode(&message))
 	l.blockedStarts = message.Blocked
 	l.partitionChecks = message.PartitionChecks
 	l.bufferMB = message.BufferMB
+	l.walSync = message.WALSync
 	l.primarySetupMS = message.PrimarySetupMS
 	l.linkTimeouts = message.LinkTimeouts
 	l.waits = message.Waits

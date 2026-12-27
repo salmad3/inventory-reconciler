@@ -462,6 +462,16 @@ class Streaming(TestCase):
                         self.assertTrue(all(d.is_dir() for d in lab.storage.values()))
                     self.assertEqual(list(Path(parent).iterdir()), [])
 
+    def test_write_through_never_accepts_arbitrary_settings(self):
+        for value in ("off", "fsync", "open_sync", "fsync_writethrough\nfsync=off"):
+            with (
+                self.subTest(value=value),
+                TemporaryDirectory() as parent,
+                patch.dict(os.environ, LAB_WAL_SYNC=value),
+                self.assertRaisesRegex(ValueError, "LAB_WAL_SYNC"),
+            ):
+                Lab(Path(parent))
+
     def test_split_rejects_duplicate_volume_before_creating_a_node(self):
         with TemporaryDirectory() as parent, ExitStack() as stack:
             lab = Lab(Path(parent))

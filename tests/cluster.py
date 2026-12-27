@@ -245,6 +245,9 @@ class Lab:
         if buffers not in ("32", "128"):
             raise ValueError("LAB_BUFFER_MB must be 32 or 128")
         self.buffer_mb = int(buffers)
+        self.wal_sync = os.environ.get("LAB_WAL_SYNC", "")
+        if self.wal_sync not in ("", "fsync_writethrough"):
+            raise ValueError("LAB_WAL_SYNC must be fsync_writethrough or unset")
         self.user = pwd.getpwuid(os.geteuid()).pw_name
         self.primary, self.standby = NODES[:2]
 
@@ -587,6 +590,8 @@ synchronous_standby_names = '{downstream or ""}'
 log_min_error_statement = panic
 log_parameter_max_length_on_error = 0
 """
+        if self.wal_sync:
+            opts += "wal_sync_method = fsync_writethrough\n"
         if upstream:
             opts += f"primary_conninfo='host={upstream} hostaddr=127.0.0.1 port={self.public_port(upstream)} user={name} application_name={name} sslmode=verify-full sslcert={directory}/cert.pem sslkey={directory}/key.pem sslrootcert={directory}/ca.pem gssencmode=disable'\n"
         (data / "postgresql.auto.conf").write_text(opts)
@@ -692,6 +697,10 @@ log_parameter_max_length_on_error = 0
                 (self.buffer_mb * 1024 * 1024,),
             ):
                 raise RuntimeError("unexpected lab storage settings")
+            actual = self.sql(node, "SHOW wal_sync_method")
+            if not actual or (self.wal_sync and self.wal_sync != actual):
+                raise RuntimeError("unexpected WAL sync method")
+            self.wal_sync = actual
 
     def config(self):
         def node(n):
@@ -942,6 +951,7 @@ def main():
                 response["waits"] = samples
                 response["storage"] = lab.monitor.storage
                 response["buffer_mb"] = lab.buffer_mb
+                response["wal_sync_method"] = lab.wal_sync
                 response["primary_setup_ms"] = lab.primary_ms
                 response["link_timeouts"] = lab.checks["link_timeouts"]
             if lab.fenced is not None:
