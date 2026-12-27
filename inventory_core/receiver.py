@@ -1,0 +1,654 @@
+"""Process authenticated reviews on a private gateway pipe."""
+
+import argparse
+import hashlib
+import hmac
+import io
+import json
+import os
+import random
+import re
+import sqlite3
+import stat
+import sys
+import time
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from .claims import (
+    TABLES,
+    Pending,
+    _conflicts,
+    _index,
+    _initialize,
+    _stage,
+    _tag,
+    _verify_key,
+)
+from .postgres import DeliveryLock, DeliveryLockTimeout, RetryTransaction, Session
+from .reconcile import (
+    DIMENSIONS,
+    MAX_ROWS,
+    compare,
+    dimensions,
+    read_register,
+    scope_of,
+)
+from .storage import InvalidStore, StoreFault, private_connection, private_db
+from .values import MAX_BYTES, Invalid, canonical, decode, obj, require, uid
+
+MAX_BODY = MAX_BYTES
+PIN = re.compile(r"[a-f0-9]{64}")
+
+
+class Denied(Exception):
+    """The connection or message is outside the operator's grant."""
+
+
+class Unavailable(Exception):
+    """Local state is missing, unreadable or invalid."""
+
+
+def private_directory(directory):
+    meta = directory.lstat()
+    if (
+        not stat.S_ISDIR(meta.st_mode)
+        or meta.st_uid != os.geteuid()
+        or meta.st_mode & 0o077
+    ):
+        raise Unavailable
+
+
+def private_file(path, limit):
+    private_directory(path.parent)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        meta = os.fstat(fd)
+        if (
+            not stat.S_ISREG(meta.st_mode)
+            or meta.st_nlink != 1
+            or meta.st_uid != os.geteuid()
+            or meta.st_mode & 0o077
+        ):
+            raise Unavailable
+        raw = handle.read(limit + 1)
+        if len(raw) > limit:
+            raise Unavailable
+        return raw
+
+
+def secret(root):
+    raw = private_file(root / "claims.key", 65).removesuffix(b"\n")
+    if not re.fullmatch(rb"[0-9a-fA-F]{64}", raw):
+        raise Unavailable
+    return bytes.fromhex(raw.decode("ascii"))
+
+
+def policy(root, pin):
+    if not PIN.fullmatch(pin):
+        raise Denied
+    try:
+        rule = obj(decode(private_file(root / "partners" / f"{pin}.json", 4096)))
+        if set(rule) != {"partner", *DIMENSIONS}:
+            raise Unavailable
+        return uid(rule, "partner"), dimensions(rule)
+    except FileNotFoundError:
+        raise Denied from None
+    except Invalid:
+        raise Unavailable from None
+
+
+def approved(root, partner, message, batch):
+    directory = root / "registers"
+    path = directory / partner / f"{message}.json"
+    try:
+        private_directory(directory)
+        register = read_register(decode(private_file(path, MAX_BODY)))
+    except FileNotFoundError:
+        raise Denied from None
+    except Invalid:
+        raise Unavailable from None
+    if register.scope != scope_of(batch["scope"]):
+        raise Denied
+    case = compare(batch, register)
+    # A sender cannot claim an arbitrary identity in the operator's index.
+    for line, movement in case.movements.items():
+        expected = register.lines.get(line)
+        if expected is None or expected.event != movement.event:
+            raise Denied
+    return case
+
+
+def lookup(db, token, digest):
+    stored = db.execute(
+        "SELECT digest,receipt FROM deliveries WHERE token=?", (token,)
+    ).fetchone()
+    if not stored:
+        return None
+    if not hmac.compare_digest(stored[0], digest):
+        return {"status": 409}
+    return {"status": 200, "receipt": stored[1]}
+
+
+def verify_store(db, key):
+    try:
+        _verify_key(db, key)
+    except Invalid:
+        raise Unavailable from None
+
+
+def database_config(root):
+    try:
+        raw = private_file(root / "postgres.json", 4096)
+    except FileNotFoundError:
+        return None
+    if os.path.lexists(root / "index.db"):
+        raise Unavailable
+    try:
+        return obj(decode(raw))
+    except Invalid:
+        raise Unavailable from None
+
+
+@contextmanager
+def transaction(
+    root,
+    *,
+    write,
+    create=False,
+    session=None,
+    administrative=False,
+    lock=DeliveryLock.CONCURRENT,
+):
+    config = database_config(root)
+    if session is not None:
+        if session.config != config:
+            raise Unavailable
+        with session.transaction(write, delivery=not administrative, lock=lock) as db:
+            yield db
+    elif config is not None:
+        # A delivery must retain both connections through the receipt check.
+        # Never pick up a newly installed pair halfway through a local request.
+        if "primary" in config and not administrative:
+            raise Unavailable
+        with (
+            closing(Session(config)) as store,
+            store.transaction(write, delivery=not administrative, lock=lock) as db,
+        ):
+            yield db
+    else:
+        with private_db(
+            root / "index.db",
+            write=write,
+            recover=not write,
+            create=create,
+            tables=TABLES,
+        ) as db:
+            yield db
+
+
+def receive(root, pin, message, raw, *, before_write=None, session=None):
+    if session is None:
+        config = database_config(root)
+        if config is not None and "primary" in config:
+            with closing(Session(config)) as store:
+                return receive(
+                    root, pin, message, raw, before_write=before_write, session=store
+                )
+    began = time.monotonic()
+    row = _identify(root, pin, message, raw)
+    (existing,), ordered = _probe(root, [row], session)
+    review = row.prepare(root, session, existing, ordered)
+    if not isinstance(review, Prepared):
+        return review
+    if before_write is not None and session is None:
+        before_write()
+    (result,) = _commit(root, [review], session, began)
+    return review.confirm(root, session, result)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class Prepared:
+    pin: str
+    partner: str
+    grant: tuple
+    key: bytes
+    token: str
+    digest: str
+    ordered: bool
+    pending: Pending | None
+
+    def confirm(self, root, session, response):
+        if session is not None and session.pair is not None:
+            if database_config(root) != session.config or policy(root, self.pin) != (
+                self.partner,
+                self.grant,
+            ):
+                raise Unavailable
+            session.confirm(self.token, self.digest, response)
+        return response
+
+    def write(self, root, db):
+        verify_store(db, self.key)
+        if policy(root, self.pin) != (self.partner, self.grant):
+            raise Denied
+        existing = lookup(db, self.token, self.digest)
+        if existing:
+            return existing
+        report = _index(db, self.pending)
+        receipt = _tag(self.key, "ack", self.token, self.digest, report["review_id"])
+        reasons = sorted({issue["code"] for issue in report["exceptions"]})
+        db.execute(
+            """INSERT INTO deliveries
+            (token,digest,receipt,review,outcome,reasons) VALUES(?,?,?,?,?,?)""",
+            (
+                self.token,
+                self.digest,
+                receipt,
+                report["review_id"],
+                report["result"],
+                canonical(reasons),
+            ),
+        )
+        return {"status": 201, "receipt": receipt}
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class Submission:
+    pin: str
+    partner: str
+    grant: tuple
+    key: bytes
+    token: str
+    digest: str
+    message: str
+    batch: dict
+
+    def prepare(self, root, session, existing, ordered):
+        # A retry remains valid after the operator archives its register.
+        pending = None
+        if existing is None:
+            case = approved(root, self.partner, self.message, self.batch)
+            pending = _stage(self.key, case)
+        review = Prepared(
+            self.pin,
+            self.partner,
+            self.grant,
+            self.key,
+            self.token,
+            self.digest,
+            ordered,
+            pending,
+        )
+        if existing is not None:
+            return review.confirm(root, session, existing)
+        return review
+
+
+def _identify(root, pin, message, raw):
+    partner, grant = policy(root, pin)
+    require(message == uid({"id": message}, "id"), "invalid message ID")
+    require(0 < len(raw) <= MAX_BODY, "invalid batch length")
+    batch = obj(decode(raw))
+    scope = scope_of(batch.get("scope"))
+    if dimensions(scope) != grant:
+        raise Denied
+    require(
+        type(batch.get("records")) is list and len(batch["records"]) <= MAX_ROWS,
+        "invalid record count",
+    )
+    key = secret(root)
+    token = _tag(key, "delivery", partner, message)
+    digest = _tag(key, "payload", token, hashlib.sha256(raw).hexdigest())
+
+    return Submission(pin, partner, grant, key, token, digest, message, batch)
+
+
+def _probe(root, rows, session):
+    # Release the snapshot before reading registers, checking the standby
+    # or waiting for a writer. The write transaction repeats each lookup.
+    with transaction(root, write=False, session=session) as db:
+        for key in {row.key for row in rows}:
+            verify_store(db, key)
+        matches = [lookup(db, row.token, row.digest) for row in rows]
+        ordered = None in matches and isinstance(db, Session) and db.order_writes()
+    return matches, ordered
+
+
+def _commit(root, reviews, session, began, *, grouped=False):
+    ordered = any(r.ordered for r in reviews)
+    # Decide before the first write. Never downgrade a waiting lock. Every retry
+    # rechecks the grant and redoes the entire serializable transaction.
+    serializations = 0
+    attempt = 0
+    paired = session is not None and session.pair is not None
+    lock_retries, interval = (7, 0.9) if paired else (1, 3.0)
+    while True:
+        lock = DeliveryLock.CONCURRENT
+        if serializations == 4:
+            # Ordinary writers can still invalidate an ordered retry. Reserve
+            # the stronger lock for four consecutive serialization failures.
+            lock = DeliveryLock.FINAL
+        elif ordered or attempt >= 2:
+            lock = DeliveryLock.ORDERED
+        try:
+            with transaction(
+                root,
+                write=True,
+                session=session,
+                lock=lock,
+            ) as db:
+                # Never retain a decision from a rolled-back attempt. A
+                # revoked grant is detected before that review can write.
+                results = []
+                for review in reviews:
+                    try:
+                        results.append(review.write(root, db))
+                    except Denied:
+                        if not grouped:
+                            raise
+                        results.append({"status": 403})
+            return results
+        except DeliveryLockTimeout:
+            # Only a rolled-back LOCK before the snapshot qualifies. Keep
+            # the same lock strength, even on the last serializable attempt.
+            # Limit nominal lock waits across all attempts. The gateway's
+            # independent nine-second deadline still covers the whole frame.
+            if (
+                session is None
+                or lock_retries == 0
+                or time.monotonic() + interval > began + 7.5
+            ):
+                raise
+            lock_retries -= 1
+        except RetryTransaction as conflict:
+            if conflict.cause == "serialization":
+                serializations += 1
+                if paired:
+                    session.note_serialization()
+                    ordered = True
+            if attempt == 4:
+                raise
+            if session is not None:
+                session.retries += 1
+            # Sleep after rollback. Stagger writers that lost the same race.
+            # Four waits centered on 2, 8, 32 and 128 ms cost at most 255 ms.
+            time.sleep(random.uniform(0.5, 1.5) * 0.002 * 4**attempt)
+            attempt += 1
+
+
+def admin(root, action, receipt=None):
+    key = secret(root)
+    path = root / "index.db"
+    if action == "enable-wal":
+        if database_config(root) is not None:
+            raise Unavailable
+        # Explicit, offline migration. Never switch an unverified index or
+        # infer that a missing store should be created.
+        admin(root, "check")
+        with private_connection(path, write=True) as db:
+            verify_store(db, key)
+            if db.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
+                raise Unavailable
+            return {"status": 200, "journal_mode": "wal"}
+    create = action == "init"
+    with transaction(root, write=create, create=create, administrative=True) as db:
+        if create:
+            _initialize(db, key)
+        else:
+            _verify_key(db, key)
+        if action == "check" and isinstance(db, Session):
+            db.check_tables(TABLES)
+        elif action == "check" and db.execute("PRAGMA quick_check(1)").fetchall() != [
+            ("ok",)
+        ]:
+            raise Unavailable
+        if action == "conflicts":
+            return _conflicts(db)
+        if action == "inspect":
+            require(receipt and PIN.fullmatch(receipt), "invalid receipt")
+            row = db.execute(
+                "SELECT review,outcome,reasons,received_at FROM deliveries WHERE receipt=?",
+                (receipt,),
+            ).fetchone()
+            require(row, "unknown receipt")
+            return {
+                "review_id": row[0],
+                "initial_result": row[1],
+                "initial_codes": json.loads(row[2]),
+                "received_utc": row[3],
+            }
+        return {"status": 200}
+
+
+def _read_review(stream):
+    header = stream.readline(128)
+    match = re.fullmatch(rb"([0-9a-f]{64}) ([a-f0-9-]{36})\n", header)
+    if not match:
+        raise Denied
+    return match[1].decode(), match[2].decode(), stream.read(MAX_BODY + 1)
+
+
+def worker(root, stream, before_write=None, session=None):
+    return receive(
+        root,
+        *_read_review(stream),
+        before_write=before_write,
+        session=session,
+    )
+
+
+def handle(root, stream, before_write=None, session=None, *, diagnostic=False):
+    return _decision(worker, root, stream, before_write, session, diagnostic=diagnostic)
+
+
+def _decision(action, *args, diagnostic=True):
+    def unavailable(cause):
+        return {"status": 503, "cause": cause} if diagnostic else {"status": 503}
+
+    try:
+        return action(*args)
+    except Denied:
+        return {"status": 403}
+    except StoreFault as error:
+        return unavailable(error.cause)
+    except InvalidStore:
+        return unavailable("store_check")
+    except Invalid:
+        return {"status": 422}
+    except (
+        OSError,
+        sqlite3.Error,
+        Unavailable,
+        ValueError,
+        TypeError,
+        RecursionError,
+        OverflowError,
+    ):
+        return unavailable("local_state")
+
+
+MAX_GROUP = 8
+
+
+def _deliver_group(root, frames, reserve, session):
+    # Resolve malformed input, denials and existing receipts independently.
+    # A new delivery can only be confirmed after the entire commit succeeds.
+    began = time.monotonic()
+
+    def identify(frame):
+        return _identify(root, *_read_review(io.BytesIO(frame)))
+
+    answers = [_decision(identify, frame) for frame in frames]
+    eligible = [i for i, row in enumerate(answers) if isinstance(row, Submission)]
+    if not eligible:
+        return answers, 0
+    probe = _decision(_probe, root, [answers[i] for i in eligible], session)
+    if isinstance(probe, dict):
+        for i in eligible:
+            answers[i] = probe.copy()
+        return answers, eligible[0]
+    matches, ordered = probe
+    for i, existing in zip(eligible, matches, strict=True):
+        answers[i] = _decision(answers[i].prepare, root, session, existing, ordered)
+    fresh = [i for i, row in enumerate(answers) if isinstance(row, Prepared)]
+    if not fresh:
+        return answers, 0
+    if reserve:
+        reserve()
+    reviews = [answers[i] for i in fresh]
+    results = _decision(lambda: _commit(root, reviews, session, began, grouped=True))
+    if isinstance(results, dict):
+        # A storage failure cannot permanently reject other callers' IDs.
+        failure = (
+            results
+            if results["status"] == 503
+            else {"status": 503, "cause": "local_state"}
+        )
+        for i in fresh:
+            answers[i] = failure.copy()
+        return answers, fresh[0]
+    for i, response in zip(fresh, results, strict=True):
+        review = answers[i]
+        if response["status"] == 403:
+            answers[i] = response
+        else:
+            answers[i] = _decision(review.confirm, root, session, response)
+    return answers, fresh[0]
+
+
+# Read a complete group before staging anything. A broken frame ends the
+# session. Only an explicitly negotiated pipe carries a one-byte count.
+def stream_reviews(
+    root, source, sink, *, coordinated=False, session=None, grouped=False
+):
+    def reserve_writer():
+        sink.write(b"write\n")
+        sink.flush()
+        if source.read(1) != b"+":
+            raise EOFError
+
+    sequence = 0
+    while prefix := source.read(1 if grouped else 4):
+        count = prefix[0] if grouped else 1
+        if not 1 <= count <= MAX_GROUP:
+            return 1
+        frames = []
+        remaining = MAX_BODY
+        for _ in range(count):
+            size = source.read(4) if grouped else prefix
+            length = int.from_bytes(size, "big")
+            if len(size) != 4 or not 102 < length <= remaining + 102:
+                return 1
+            frame = source.read(length)
+            if len(frame) != length:
+                return 1
+            frames.append(frame)
+            remaining -= length - 102
+        if session is not None:
+            session.retries = 0
+            session.lock_waits.clear()
+        try:
+            reserve = reserve_writer if coordinated else None
+            if grouped:
+                responses, owner = _deliver_group(root, frames, reserve, session)
+            else:
+                owner = 0
+                responses = [
+                    handle(root, io.BytesIO(frame), reserve, session, diagnostic=True)
+                ]
+        except EOFError:
+            return 1
+        # Count transaction retries and lock waits only once per group.
+        if session is not None and session.retries:
+            responses[owner]["retries"] = session.retries
+        if session is not None and session.lock_waits:
+            responses[owner]["lock_waits"] = session.lock_waits
+        for response in responses:
+            sequence += 1
+            sink.write(
+                (canonical(response | {"sequence": sequence}) + "\n").encode("ascii")
+            )
+        sink.flush()
+        del frame, frames, responses, response
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        "action",
+        choices=[
+            "init",
+            "check",
+            "enable-wal",
+            "inspect",
+            "conflicts",
+            "receive",
+            "stream",
+            "coordinated",
+        ],
+    )
+    p.add_argument("directory", type=Path)
+    p.add_argument("--receipt")
+    p.add_argument("--announce", action="store_true")
+    p.add_argument("--groups", action="store_true")
+    args = p.parse_args()
+    if args.groups and args.action not in ("check", "coordinated"):
+        p.error("--groups requires check or coordinated")
+
+    def announce():
+        sys.stdout.buffer.write(b"groups 2\n" if args.groups else b"ready 2\n")
+        sys.stdout.buffer.flush()
+
+    if args.action == "coordinated":
+        config = database_config(args.directory)
+        if config is not None:
+            with closing(Session(config)) as session:
+                if args.announce:
+                    with session.transaction(False) as db:
+                        verify_store(db, secret(args.directory))
+                    announce()
+                return stream_reviews(
+                    args.directory,
+                    sys.stdin.buffer,
+                    sys.stdout.buffer,
+                    session=session,
+                    grouped=args.groups,
+                )
+        # An idle handle keeps WAL state alive across short transactions.
+        # No snapshot, key or authorization survives a request.
+        with private_connection(args.directory / "index.db", write=True) as anchor:
+            anchor.execute("PRAGMA journal_mode").fetchone()
+            if args.announce:
+                verify_store(anchor, secret(args.directory))
+                announce()
+            return stream_reviews(
+                args.directory,
+                sys.stdin.buffer,
+                sys.stdout.buffer,
+                coordinated=True,
+                grouped=args.groups,
+            )
+    if args.action == "stream":
+        return stream_reviews(args.directory, sys.stdin.buffer, sys.stdout.buffer)
+    if args.action == "receive":
+        result = handle(args.directory, sys.stdin.buffer)
+    else:
+        try:
+            result = admin(args.directory, args.action, args.receipt)
+        except (Invalid, Unavailable, OSError, sqlite3.Error):
+            return 1
+        if args.action == "check":
+            result["protocol"] = 2
+            if args.groups:
+                result["group_size"] = MAX_GROUP
+    print(canonical(result))
+    if args.action != "receive" and result.get("status", 200) != 200:
+        return 1
+    return int(bool(result.get("conflicts")))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
