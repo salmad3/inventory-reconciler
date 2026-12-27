@@ -264,7 +264,7 @@ class Streaming(TestCase):
         with patch.object(
             lab,
             "sql",
-            side_effect=["0/1B", psycopg.errors.ConnectionTimeout(), False, True, True],
+            side_effect=["0/1B", psycopg.errors.ConnectionTimeout(), 80, 0, -16],
         ) as sql:
             lab.converge()
         calls = [call.args for call in sql.call_args_list]
@@ -273,6 +273,22 @@ class Streaming(TestCase):
         )
         self.assertTrue(all(row[2] == ("0/1B",) for row in calls[1:]))
         self.assertEqual(lab.checks["link_timeouts"], 1)
+
+    def test_convergence_reports_missing_and_late_samples(self):
+        lab = Lab(Path(self.enterContext(TemporaryDirectory())))
+        lab.active = {"bravo", "charlie"}
+        lab.primary = "bravo"
+        for gap in (None, 80, 0):
+            with (
+                patch.object(lab, "sql", side_effect=["0/AB", gap]) as sql,
+                patch("tests.cluster.time.monotonic", side_effect=[0, 16]),
+                self.assertRaisesRegex(
+                    TimeoutError,
+                    f"peer=charlie samples=1 first_gap_bytes={gap} last_gap_bytes={gap}",
+                ),
+            ):
+                lab.converge()
+            self.assertEqual(sql.call_count, 2)
 
     def test_promotion_reports_replay_gaps_without_relaxing_the_deadline(self):
         lab = Lab(Path(self.enterContext(TemporaryDirectory())))

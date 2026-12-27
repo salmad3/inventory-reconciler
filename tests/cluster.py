@@ -731,11 +731,33 @@ log_parameter_max_length_on_error = 0
     def converge(self):
         lsn = self.sql(self.primary, "SELECT pg_current_wal_flush_lsn()::text")
         for peer in sorted(self.active - {self.primary}):
-            self.wait_replication(
-                lambda peer=peer: self.sql(
-                    peer, "SELECT pg_last_wal_replay_lsn() >= %s::pg_lsn", (lsn,)
-                )
+            self.wait_replay(peer, lsn)
+
+    def wait_replay(self, peer, target):
+        first = gap = None
+        samples = 0
+        timeouts = self.checks["link_timeouts"]
+
+        def caught_up():
+            nonlocal first, gap, samples
+            gap = self.sql(
+                peer,
+                "SELECT (%s::pg_lsn - pg_last_wal_replay_lsn())::bigint",
+                (target,),
             )
+            if samples == 0:
+                first = gap
+            samples += 1
+            return gap is not None and gap <= 0
+
+        try:
+            self.wait_replication(caught_up)
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"replication did not converge peer={peer} samples={samples} "
+                f"first_gap_bytes={first} last_gap_bytes={gap} "
+                f"link_timeouts={self.checks['link_timeouts'] - timeouts}"
+            ) from exc
 
     def replication_port(self):
         return self.sql(
