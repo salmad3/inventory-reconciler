@@ -1,0 +1,118 @@
+name: Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  core:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check reconciliation and replay
+        run: make test stress PYTHON=python
+
+  receiver:
+    name: PostgreSQL 16 and distribution
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LAB_PG_BIN: /usr/lib/postgresql/16/bin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Locate PostgreSQL binaries
+        run: |
+          if [[ ! -x "$LAB_PG_BIN/initdb" ]]; then
+            sudo apt-get update -o APT::Update::Error-Mode=any
+            sudo apt-get install -y --no-install-recommends postgresql-16 postgresql-client-16
+          fi
+          "$LAB_PG_BIN/postgres" --version
+      - name: Install verified wheels
+        run: |
+          python -m venv "$RUNNER_TEMP/checks"
+          source "$RUNNER_TEMP/checks/bin/activate"
+          python -m pip install --require-hashes --only-binary=:all: -r ci/requirements.txt
+          python -m pip check
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+      - name: Check formatting and repository links
+        run: |
+          make lint
+          python ci/check_docs.py
+      - name: Test local writes, replication and failover
+        run: python -m ci.postgres
+      - name: Install the wheel and verify the documented cases
+        run: |
+          python -m pip wheel --no-build-isolation --no-deps --no-index --wheel-dir "$RUNNER_TEMP/wheels" .
+          python -m venv "$RUNNER_TEMP/package"
+          source "$RUNNER_TEMP/package/bin/activate"
+          python -m pip install --no-index --no-deps "$RUNNER_TEMP"/wheels/*.whl
+          python -I ci/check_wheel.py
+
+  delivery:
+    name: Go ${{ matrix.go }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.26.11", "1.27.4"]
+    env:
+      GOTOOLCHAIN: local
+      GOWORK: "off"
+      TEST_PYTHON: python3.12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go }}
+          cache-dependency-path: gateway/go.sum
+      - name: Verify dependencies and run the race detector
+        working-directory: gateway
+        run: |
+          go mod download
+          go mod verify
+          go mod tidy -diff
+          test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
+          go vet ./...
+          go test -count=1 -race -timeout=180s ./...
+          git diff --exit-code -- go.mod go.sum
+      - name: Exercise the compiled gateway on loopback
+        run: make gateway-load PROFILE=smoke PYTHON=python3.12
