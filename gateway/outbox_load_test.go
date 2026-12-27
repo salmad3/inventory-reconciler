@@ -278,42 +278,6 @@ func produce(ctx context.Context, box *outbox, size int, groupWait time.Duration
 	}
 }
 
-// A second filesystem is optional and only used with synthetic reviews.
-// Allocate a new private child on it for each run. Never reuse a real queue.
-func storageParent(t *testing.T, replicated bool) (string, string) {
-	t.Helper()
-	root := t.TempDir()
-	mode := os.Getenv("LAB_STORAGE")
-	if mode == "" {
-		return root, "default"
-	}
-	if !replicated {
-		t.Fatal("LAB_STORAGE requires the disposable replication lab")
-	}
-	alt := os.Getenv("LAB_STORAGE_ROOT")
-	if !filepath.IsAbs(alt) || !private(alt, true) {
-		t.Fatal("LAB_STORAGE_ROOT must be a private directory")
-	}
-	var a, b syscall.Stat_t
-	check(t, syscall.Stat(root, &a))
-	check(t, syscall.Stat(alt, &b))
-	if a.Dev == b.Dev {
-		t.Fatal("expected a second filesystem")
-	}
-	switch mode {
-	case "senders", "all":
-		dir, err := os.MkdirTemp(alt, "inv-outbox-")
-		check(t, err)
-		t.Cleanup(func() { check(t, os.RemoveAll(dir)) })
-		return dir, mode
-	case "writer", "followers", "database", "bootstrap":
-		return root, mode
-	default:
-		t.Fatal("unknown LAB_STORAGE")
-		return "", ""
-	}
-}
-
 func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages *os.File, journal string) {
 	t.Helper()
 	limit := loadCapacity(t)
@@ -344,7 +308,7 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 	var producers sync.WaitGroup
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	parent, placement := storageParent(t, d.lab != nil)
+	parent := d.storage.senders
 	// No connection between the drainers and the input file. The only
 	// source of a retry after SIGKILL is each sender's on-disk queue.
 	for i, dir := range ids {
@@ -571,6 +535,7 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 		report["discarded_replies"] = discarded
 		report["source_settings"] = plan
 	}
+	report["alternate_volume"] = d.storage.volume
 	report["storage_wait_ms"] = wait.Milliseconds()
 	report["adaptive"] = loadAdaptive(t)
 	report["receiver_groups"] = os.Getenv("LOAD_COMMIT_GROUPS") == "1"
@@ -622,7 +587,6 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 		if replicated != count {
 			t.Fatal("replicated count mismatch")
 		}
-		report["alternate_volume"] = placement
 		report["replica_rows"] = replicated
 		if os.Getenv("LOAD_TIMINGS") == "1" {
 			if len(d.lab.waits) == 0 {

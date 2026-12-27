@@ -1,0 +1,120 @@
+package main
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+)
+
+func TestLoadStoragePlacement(t *testing.T) {
+	for _, tc := range []struct {
+		mode, profile, journal string
+		writer, senders, valid bool
+	}{
+		{"", "faults", "", false, false, true},
+		{"writer", "faults", "persist", true, false, true},
+		{"senders", "durable-faults", "wal", false, true, true},
+		{"all", "producers", "delete", true, true, true},
+		{"writer", "pressure", "replicated", false, false, true},
+		{"all", "pressure", "replicated", false, true, true},
+		{"followers", "producers", "wal", false, false, false},
+		{"writer", "faults", "postgres", false, false, false},
+		{"senders", "faults", "persist", false, false, false},
+		{"all", "smoke", "", false, false, false},
+		{"invalid", "outbox", "", false, false, false},
+	} {
+		w, s, err := placement(tc.mode, tc.profile, tc.journal)
+		if (err == nil) != tc.valid || w != tc.writer || s != tc.senders {
+			t.Errorf("%+v got %v %v %v", tc, w, s, err)
+		}
+	}
+}
+
+func TestLoadRejectsInvalidStorageRoot(t *testing.T) {
+	root := t.TempDir()
+	child := t.TempDir()
+	check(t, os.Chmod(child, 0700))
+	link := filepath.Join(root, "alias")
+	check(t, os.Symlink(child, link))
+	for _, alt := range []string{"", ".", child, link, filepath.Join(root, "absent")} {
+		if err := checkVolume(root, alt); err == nil {
+			t.Fatalf("accepted %q", alt)
+		}
+	}
+}
+
+// Replicated profiles place the database through the PostgreSQL lab.
+// A SQLite writer owns the entire receiver state, including registers.
+func placement(mode, profile, journal string) (writer, senders bool, err error) {
+	if mode == "" {
+		return false, false, nil
+	}
+	if journal == "replicated" {
+		switch mode {
+		case "bootstrap", "writer", "followers", "database":
+			return false, false, nil
+		case "senders", "all":
+			return false, true, nil
+		}
+	}
+	hasQueues := profile == "outbox" || profile == "durable-faults" || profile == "contention" || profile == "producers"
+	sqlite := journal == "" || journal == "delete" || journal == "persist" || journal == "wal"
+	switch {
+	case mode == "writer" && sqlite:
+		return true, false, nil
+	case mode == "senders" && hasQueues:
+		return false, true, nil
+	case mode == "all" && sqlite && hasQueues:
+		return true, true, nil
+	default:
+		return false, false, errors.New("invalid LAB_STORAGE for this profile and journal")
+	}
+}
+
+func checkVolume(root, alt string) error {
+	if !filepath.IsAbs(alt) || !private(alt, true) {
+		return errors.New("LAB_STORAGE_ROOT must be an absolute private directory")
+	}
+	var a, b syscall.Stat_t
+	if err := syscall.Stat(root, &a); err != nil {
+		return err
+	}
+	if err := syscall.Stat(alt, &b); err != nil {
+		return err
+	}
+	if a.Dev == b.Dev {
+		return errors.New("expected a second filesystem")
+	}
+	return nil
+}
+
+type loadStorage struct{ writer, senders, source, volume string }
+
+func loadPaths(t *testing.T, profile string) loadStorage {
+	t.Helper()
+	paths := loadStorage{writer: t.TempDir(), senders: t.TempDir(), source: t.TempDir(), volume: "default"}
+	mode := os.Getenv("LAB_STORAGE")
+	if mode == "" {
+		return paths
+	}
+	writer, senders, err := placement(mode, profile, os.Getenv("LOAD_JOURNAL"))
+	check(t, err)
+	alt := os.Getenv("LAB_STORAGE_ROOT")
+	check(t, checkVolume(paths.source, alt))
+	paths.volume = mode
+	fresh := func(prefix string) string {
+		dir, err := os.MkdirTemp(alt, prefix)
+		check(t, err)
+		t.Cleanup(func() { check(t, os.RemoveAll(dir)) })
+		return dir
+	}
+	if writer {
+		paths.writer = fresh("inv-receiver-")
+	}
+	if senders {
+		paths.senders = fresh("inv-outbox-")
+	}
+	return paths
+}

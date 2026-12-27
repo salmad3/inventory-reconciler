@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +27,7 @@ type producerDrill struct {
 // filling its window loses its output. Its replacement replays the same input.
 func (d *service) measureProducers(t *testing.T, identities []string, messages io.Reader, journal string) {
 	t.Helper()
+	t.Log("alternate volume", d.storage.volume)
 	raw, err := io.ReadAll(messages)
 	check(t, err)
 	bodies := bytes.Split(bytes.TrimSuffix(raw, []byte{'\n'}), []byte{'\n'})
@@ -36,7 +38,7 @@ func (d *service) measureProducers(t *testing.T, identities []string, messages i
 	// limit can trigger recovery, and the first failure still fails the drill.
 	drill := producerDrill{service: d, identities: identities, bodies: bodies, journal: journal}
 	for peer := range drill.queues {
-		drill.queues[peer] = filepath.Join(t.TempDir(), "queue")
+		drill.queues[peer] = filepath.Join(d.storage.senders, fmt.Sprintf("queue-%d", peer))
 	}
 	if !t.Run("delivery", drill.run) && drill.expired {
 		t.Run("recovery", drill.run)

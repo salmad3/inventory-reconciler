@@ -32,8 +32,8 @@ def stamp(dt):
     return dt.strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
 
 
-def generate(root, count, peers):
-    with (root / "messages").open("xb") as stream:
+def generate(root, count, peers, source):
+    with (source / "messages").open("xb") as stream:
         for i in range(1, count + 1):
             client = (i - 1) % peers
             begin = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(minutes=i)
@@ -99,7 +99,7 @@ def ensure(ok):
         raise ValueError("delivery verification failed")
 
 
-def verify(root, peers):
+def verify(root, peers, source):
     from inventory_core.receiver import admin
 
     key = bytes.fromhex((root / "claims.key").read_text().strip())
@@ -119,12 +119,12 @@ def verify(root, peers):
             "SELECT token,digest,receipt,review,outcome,reasons FROM deliveries"
         )
     }
-    replies = json.loads((root / "answers").read_bytes())
+    replies = json.loads((source / "answers").read_bytes())
     counts = Counter()
     rows, slots, voids = set(), set(), set()
     events = defaultdict(set)
     outcomes = {}
-    with (root / "messages").open("rb") as stream:
+    with (source / "messages").open("rb") as stream:
         for i, (line, reply) in enumerate(zip(stream, replies, strict=True), 1):
             raw = line.rstrip(b"\n")
             token = tag("delivery", uid(1000 + (i - 1) % peers), uid(i))
@@ -193,12 +193,12 @@ def verify(root, peers):
 
 
 if __name__ == "__main__":
-    op, location, count, peers = sys.argv[1:]
+    op, location, count, peers, source = sys.argv[1:]
     if op == "generate":
-        generate(Path(location), int(count), int(peers))
+        generate(Path(location), int(count), int(peers), Path(source))
     elif op == "lock":
         block_writer(Path(location))
     elif op == "verify":
-        verify(Path(location), int(peers))
+        verify(Path(location), int(peers), Path(source))
     else:
         raise ValueError("unknown operation")

@@ -85,6 +85,7 @@ func schedule(mode string) []stage {
 }
 
 type service struct {
+	storage      loadStorage
 	binary, addr string
 	site         *site
 	cmd          *exec.Cmd
@@ -213,7 +214,7 @@ func (d *service) fault(t *testing.T, p stage, tick int) {
 		}
 	case "writer_lock":
 		if tick == 3*p.rate {
-			cmd := exec.CommandContext(t.Context(), d.site.g.backend.python, "-I", "-B", "load/workload.py", "lock", d.site.state, "0", "0")
+			cmd := exec.CommandContext(t.Context(), d.site.g.backend.python, "-I", "-B", "load/workload.py", "lock", d.site.state, "0", "0", d.site.source)
 			cmd.Stdout = &d.lockOutput
 			check(t, cmd.Start())
 			d.lock = cmd
@@ -248,7 +249,7 @@ func (d *service) fault(t *testing.T, p stage, tick int) {
 func helper(t *testing.T, s *site, op string, count int) []byte {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), s.g.backend.python, "-I", "-B", "load/workload.py",
-		op, s.state, strconv.Itoa(count), strconv.Itoa(participants))
+		op, s.state, strconv.Itoa(count), strconv.Itoa(participants), s.source)
 	data, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("workload %s: %s", op, data)
@@ -361,7 +362,7 @@ func checkIndex(t *testing.T, s *site, replies []string) json.RawMessage {
 	t.Helper()
 	encoded, err := json.Marshal(replies)
 	check(t, err)
-	put(t, filepath.Join(s.state, "answers"), encoded)
+	put(t, filepath.Join(s.source, "answers"), encoded)
 	return json.RawMessage(helper(t, s, "verify", len(replies)))
 }
 
@@ -444,7 +445,9 @@ func TestGatewayLoad(t *testing.T) {
 	if len(stages) == 0 && mode != "producers" {
 		t.Fatal("unknown load profile")
 	}
-	s := setup(t)
+	storage := loadPaths(t, mode)
+	s := setupAt(t, storage.writer)
+	s.source = storage.source
 	if installed := os.Getenv("LOAD_PYTHON"); installed != "" {
 		if !filepath.IsAbs(installed) {
 			t.Fatal("expected absolute interpreter")
@@ -471,14 +474,14 @@ func TestGatewayLoad(t *testing.T) {
 		count += p.rate * p.seconds
 	}
 	helper(t, s, "generate", count)
-	messages, err := os.Open(filepath.Join(s.state, "messages"))
+	messages, err := os.Open(filepath.Join(s.source, "messages"))
 	check(t, err)
 	defer messages.Close()
 	input := bufio.NewReaderSize(messages, 1<<20)
 
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	check(t, err)
-	d := service{binary: filepath.Join(t.TempDir(), "gateway"), addr: ln.Addr().String(), site: s, lab: lab}
+	d := service{storage: storage, binary: filepath.Join(t.TempDir(), "gateway"), addr: ln.Addr().String(), site: s, lab: lab}
 	check(t, ln.Close())
 	check(t, exec.CommandContext(t.Context(), "go", "build", "-trimpath", "-o", d.binary, ".").Run())
 	t.Cleanup(func() { d.stop(t, true) })
@@ -574,7 +577,7 @@ func TestGatewayLoad(t *testing.T) {
 		summaries = append(summaries, row)
 		pos = end
 	}
-	report := map[string]any{"profile": mode, "journal": journal, "platform": runtime.GOOS + "/" + runtime.GOARCH,
+	report := map[string]any{"profile": mode, "alternate_volume": storage.volume, "journal": journal, "platform": runtime.GOOS + "/" + runtime.GOARCH,
 		"go": runtime.Version(), "peers": participants, "wall_s": math.Round(elapsed.Seconds()*100) / 100,
 		"max_outstanding": maxActive, "bytes": totalBytes, "checks": evidence,
 		"stages": summaries, "total": summarize(samples)}

@@ -92,6 +92,7 @@ func (a ca) issue(t *testing.T, dir string, server bool, trust ca) string {
 }
 
 type site struct {
+	source                                  string
 	state, serverDir, clientDir, grant, pin string
 	servers, clients                        ca
 	g                                       *gateway
@@ -100,8 +101,13 @@ type site struct {
 
 func setup(t *testing.T) *site {
 	t.Helper()
+	return setupAt(t, t.TempDir())
+}
+
+func setupAt(t *testing.T, state string) *site {
+	t.Helper()
 	s := &site{
-		state: t.TempDir(), serverDir: t.TempDir(), clientDir: t.TempDir(),
+		state: state, serverDir: t.TempDir(), clientDir: t.TempDir(),
 		servers: authority(t), clients: authority(t),
 		data: read(t, "../fixtures/matched.json"),
 	}
