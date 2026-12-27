@@ -89,6 +89,18 @@ class Postgres(TestCase):
     def send(self, pair):
         return receive(self.root, PIN, *pair)
 
+    def test_provisioning_budget_does_not_apply_to_delivery(self):
+        with (
+            closing(Session(self.config)) as session,
+            session.transaction(True, delivery=True) as db,
+        ):
+            limits = db.execute(
+                """SELECT current_setting('statement_timeout'),
+                              current_setting('lock_timeout'),
+                              current_setting('synchronous_commit')"""
+            ).fetchone()
+            self.assertEqual(limits, ("6s", "3s", "on"))
+
     def test_replay_race_and_key_isolation(self):
         with ThreadPoolExecutor(4) as pool:
             responses = list(

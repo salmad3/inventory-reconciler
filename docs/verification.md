@@ -30,6 +30,8 @@ export LAB_PG_BIN=/usr/lib/postgresql/16/bin
 
 The [launcher](../ci/postgres.py) creates a disposable cluster in a private directory and checks data checksums after shutdown. The [database tests](../tests/test_postgres.py) force serialization conflicts, abort writes, block locks and compare results with SQLite. The full suite fails on any skipped test.
 
+The [test fixture](../tests/pgstore.py) gives `CREATE DATABASE` the lab’s 35-second command budget on a separate connection. It closes that connection before opening the receiver. Delivery statements still have six seconds and lock waits have three.
+
 The [replication tests](../tests/test_replication.py) start a fresh primary on loopback and rename its empty default database to `reviews`. Before admitting traffic, the lab captures one gzip archive with `pg_basebackup`, including the required write-ahead log. It extracts separate database directories in parallel with `tar` under one 35-second deadline. After verification, `cp` creates an independent second copy. Both must pass `initdb --sync-only` and `pg_verifybackup` before either follower starts. Keep `pg_waldump` alongside the other PostgreSQL tools. The tests pause replay, interrupt replication and compare receipts before and after promotion.
 
 ### Primary setup under disk contention

@@ -417,7 +417,7 @@ func loadJournal(t *testing.T, s *site) string {
 		// fresh() creates a unique test database, never an existing ledger.
 		py := s.g.backend.python
 		cmd := exec.CommandContext(t.Context(), py, "-I", "-B", "-c",
-			"import sys,json;sys.path.insert(0,'../tests');from pgstore import fresh;print(json.dumps(fresh()))")
+			"import sys,json;sys.path.insert(0,'..');from tests.pgstore import fresh;print(json.dumps(fresh()))")
 		data, err := cmd.Output()
 		check(t, err)
 		check(t, os.Remove(filepath.Join(s.state, "index.db")))
