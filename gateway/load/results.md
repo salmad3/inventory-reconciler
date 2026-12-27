@@ -1,6 +1,6 @@
 # Delivery under contention
 
-If the receiver stalls, keep each review at its source until the sender confirms a durable enqueue. In a local fault drill, four pending entries per sender kept the combined queue at 64 or fewer. Another 444 scheduled reviews were still waiting at their sources at the busiest one-second sample. All 1,120 eventually reached the receiver.
+Keep each review at its source until the sender confirms a durable enqueue. Four pending entries per sender capped the combined queue at 64. In the [slowest rollback run](#delayed-commits), another 928 scheduled reviews waited at their sources. The receiver eventually confirmed all 1,120.
 
 ## Shared storage
 
@@ -27,27 +27,29 @@ Two later rounds also ran direct fault drills on the same disk. Each of the six 
 
 The [producer drill](README.md#producer-restarts) interrupts eight of sixteen producers after their first four entries reach disk. Each producer has 64 reviews. A batch can wait 45 seconds for space. The whole run has 90 seconds to complete, including queue creation and restarts.
 
-In the original rollback run, three producers exhausted their capacity waits. The 90-second limit stopped the remaining 13 after the receiver logged 353 new receipts. Repeating the drill on the original code gave the same exit counts and 338 new receipts.
+One rollback run logged 428 new receipts across 70 commits before the deadline. The gateway recorded six worker timeouts. Even eight reviews on every commit would have covered only 560. The WAL receiver running alongside it verified all 1,024 in 44.72 seconds.
 
-The receiver sometimes started the next write before callers released the previous group’s slots. To isolate the cost, a disposable test copy paused for 400 ms immediately before each SQLite commit that changed the existing receiver index. The rollback journal and full synchronization stayed enabled.
+To test whether larger groups could close the gap, four disposable copies ran side by side with the same producer inputs. The default rollback receiver logged 317 creations before timeout. Doubling both the admission limit and group size from eight to sixteen brought that count to 402. Both needed recovery. Keeping the limit at eight and reusing the journal verified all 1,024 in 59.99 seconds on the first pass.
 
-| Admission wait | Wait to fill a group | Result |
-| --- | --- | --- |
-| 100 ms | None | 768 new receipts logged before timeout |
-| 100 ms | 5 ms | 954 new receipts logged before timeout |
-| 1 s | 5 ms | All 1,024 receipts verified in 66.47 s |
+In a separate instrumented comparison, the default receiver spent 39.29 seconds processing writes after the schema check and before calling `commit()` and 4.49 seconds in that call. With journal reuse those totals were 5.69 and 12.90 seconds. Timing only the final call would have missed where the receiver spent most of its time.
 
-The first run recorded 96 single writes and 96 groups of seven. That averages four receipts per write. Even without other costs, 256 writes at 400 ms take 102.4 seconds. With both waits enabled, 127 of 129 writes carried eight receipts. A repeat verified all 1,024 in 68.99 seconds.
+Waiting briefly for more reviews can help when commits are slow. With a 400 ms pause before each write commit, immediate dispatch produced 96 single writes and 96 groups of seven. At four reviews per write, 1,024 reviews take at least 102.4 seconds. A one-second admission wait and five milliseconds to fill a group brought that run down to 66.47 seconds. Repeating the delayed drill with journal reuse took 61.88 seconds. Of 129 commits, 127 carried eight reviews.
 
-On a shared disk without the artificial pause, three replicated workloads, database tests and direct submissions competed with the producers. With both waits enabled, the WAL receiver verified 1,024 receipts in 44.72 seconds. Rollback logged 428 new receipts and six worker timeouts before the cutoff. Even a full group on every one of its 70 logged commits would have covered only 560 reviews. Extra queue space cannot make that write rate meet the deadline.
+With both waits enabled, three producer drills, two durable senders, three replicated workloads and the database tests shared a disk. The SQLite tests in the table used no artificial delay. Each producer drill verified 1,024 receipts on the first pass. Each durable sender verified all 1,120 receipts, including 22 deliberately lost replies.
 
-To check recovery, a separate run kept the 400 ms pause through a restart. When the first pass timed out, the worker log showed 544 new receipts and the HTTP log showed 538 successful creations. The harness reopened the same queues and repeated the original input. The receiver created 480 more receipts and the audit verified all 1,024. Recovery took another 76.79 seconds. In an earlier test of the recovery harness under the same delay, one producer exhausted its capacity wait during replay.
+| SQLite journal | Producer restart drill | Durable sender receipt p99 | Peak waiting at source |
+| --- | ---: | ---: | ---: |
+| Default rollback | 56.14 s | 28.09 s | 790 |
+| Reused rollback | 33.48 s | 13.56 s | 278 |
+| WAL | 29.49 s | Unmeasured | Unmeasured |
 
-A separate WAL test blocked receiver commits for 55 seconds. One producer exited with status 75 after its 45-second capacity wait, and the harness stopped the other 15. Replaying the same input from the same queues took 24.20 seconds, including the rest of the stall. All 16 producers completed and all 1,024 receipts matched. The drill still failed its first deadline.
+Each replicated workload verified all 7,200 receipts. Five database tests timed out during setup. The lab now gives [database creation](../../docs/verification.md#run-the-full-database-suite) its own 35-second budget. Delivery queries retain their six-second limit. All 95 tests passed on a separate run.
+
+A recovery test kept the 400 ms pause through a restart. When the first pass timed out, the worker log showed 544 new receipts and the HTTP log showed 538 successful creations. The harness reopened the same queues and repeated the original input. The receiver created 480 more receipts and the audit verified all 1,024. Recovery took another 76.79 seconds. In an earlier test of the recovery harness under the same delay, one producer exhausted its capacity wait during replay.
+
+A WAL test blocked receiver commits for 55 seconds. One producer exited with status 75 after its 45-second capacity wait, and the harness stopped the other 15. Replaying the same input from the same queues took 24.20 seconds, including the rest of the stall. All 16 producers completed and all 1,024 receipts matched. The drill still failed its first deadline.
 
 ## Lost replies
-
-One earlier [direct run](README.md) confirmed 749 of 1,120 scheduled submissions. The generator skipped 295 arrivals at its limit of 256 active calls. Of the 76 attempted submissions without verified replies, the receiver had committed six. The temporary store no longer exists.
 
 The [paired drills](README.md#durable-delivery-under-the-same-faults) scheduled the same arrivals, restarted the gateway and asked a competing writer to hold its lock for five seconds. Both used one warm worker, a one-second admission wait and a five-millisecond wait to fill a group. The direct client could make up to six attempts per submission. The outbox kept retrying from disk and paused each source independently when its window filled.
 
@@ -60,17 +62,40 @@ The direct rollback run skipped 213 arrivals and exhausted nine retry budgets. O
 
 With three competing replicated workloads and a two-second admission wait, the direct WAL sender confirmed only 719 reviews. The remaining 401 comprised 317 skipped arrivals and 84 exhausted retry budgets. Replay returned seven existing receipts and created 394. The audit verified all 1,120. The first pass still failed.
 
-With a 175 ms pause before each write commit on rollback storage, both outbox runs recovered all 1,120 receipts, including 22 discarded replies per run. Receipt p99 reached 54.11 seconds with a one-second admission wait and 50.12 seconds with two seconds. The corresponding direct runs confirmed 675 and 647 receipts before replay.
+### Delayed commits
+
+With a 175 ms pause before each write commit, the default rollback journal produced 99th percentile receipt times of 54.11 seconds and 50.12 seconds with admission waits of one and two seconds. For the slowest 12 reviews in the first run, the wait before dispatch averaged 46.38 seconds. The final HTTP attempt averaged 0.61 seconds. A full queue held later arrivals at the source while the receiver processed earlier writes.
+
+Each row below pairs simultaneous outbox runs with one second for admission and the same 175 ms pause. Every run verified 1,120 receipts and recovered 22 discarded replies.
+
+| Other work on the host | Default rollback p99 | Reused rollback p99 |
+| --- | ---: | ---: |
+| Replicated load, direct submissions and database tests | 100.96 s | 51.45 s |
+| Failover, WAL and database tests | 33.38 s | 11.43 s |
+| Failover, WAL, direct submissions and producer restarts | 48.70 s | 14.47 s |
+
+The last row used the [stricter reply loss check](README.md#durable-delivery-under-the-same-faults). The concurrent WAL run reached 13.96 seconds. The default rollback sender observed three HTTP 503s and the sender using journal reuse observed six. Both retried successfully.
+
+In the first row, the peak waiting at the source fell from 928 to 629 with journal reuse. The slowest 12 reviews still waited an average of 44.14 seconds for dispatch. The same journal setting produced widely different latencies as competing writes changed.
+
+Against the same receiver using journal reuse, the direct sender confirmed 612 of 1,120 in that run. Offline replay found six existing receipts and created 502. The lock injection failed in the default direct run, so it provides no comparison. In a repeat under lighter load, both lock injections succeeded. The direct sender needed replay for 18 reviews with the default receiver and four with journal reuse.
 
 ## Failover
 
 The [cutover drill](README.md#read-the-timing-report) stops the old writer and verifies every confirmed receipt on the promotion candidate before resuming delivery. Compare `confirmed_before_promotion` with `rows_before_promotion`. A committed review can reach the standby even if its reply never reaches the sender. A missing confirmed receipt fails the drill immediately.
 
-The five-minute run used a nine-second storage wait, 100 ms for admission and 5 ms to fill a commit group. At promotion the standby held all 4,973 receipts that senders had confirmed. The fence blocked four attempts to restart the former writer. All 14,400 receipts matched the replica after recovery. Senders observed two HTTP 503s and 119 HTTP 429s. Arrival to receipt p99 was 11.48 seconds. The drill shared the host with other tests.
+Two five-minute runs used a nine-second storage wait, 100 ms for admission and 5 ms to fill a commit group. Each standby held every confirmed receipt at promotion. In both runs the fence blocked four attempts to restart the former writer and all 14,400 receipts matched the replica after recovery.
+
+| Run | Confirmed at promotion | Receipt p99 | HTTP 429 | HTTP 503 |
+| --- | ---: | ---: | ---: | ---: |
+| Earlier | 4,973 | 11.48 s | 119 | 2 |
+| During the journal comparison | 4,972 | 7.49 s | 81 | 4 |
+
+Both runs used PostgreSQL. The SQLite journal setting affected a separate workload on the same host.
 
 ## Reproduction
 
-Use the [database setup](../../docs/verification.md#run-the-full-database-suite) and run the following commands in separate shells. The first starts one replicated workload with the current worker. The second exercises producer restarts with both waits enabled. Set `LOAD_JOURNAL=delete` in the second command to compare rollback behavior on a fresh store.
+Use the [database setup](../../docs/verification.md#run-the-full-database-suite) and run the following commands in separate shells. The first starts one replicated workload with the current worker. The second exercises producer restarts with both waits enabled. Repeat the second command with `LOAD_JOURNAL=delete` and `LOAD_JOURNAL=persist` to compare rollback journals on fresh stores.
 
 ```sh
 LOAD_PYTHON="$PWD/.venv/bin/python" GOMAXPROCS=4 \
@@ -88,4 +113,6 @@ LOAD_WARM=1 LOAD_COMMIT_GROUPS=1 LOAD_JOURNAL=wal \
   go test -C gateway -race -count=1 -timeout=5m -v -run '^TestGatewayLoad$' .
 ```
 
-The trials used Go 1.27.4, Python 3.12.11, psycopg 3.3.10 and PostgreSQL 18.7 on Apple silicon. All live databases and journals shared a disk. Only [catalog preparation](../../docs/verification.md#primary-setup-under-disk-contention) used a separate memory volume. The Go race detector monitored the producer tests. These commands use the real storage path without the artificial commit delays. Host contention varied between runs.
+The journal comparisons used Go 1.27.4, Python 3.12.11, SQLite 3.50.4, psycopg 3.3.10 and PostgreSQL 18.7 on Apple silicon. All live databases and journals shared a disk. Only [catalog preparation](../../docs/verification.md#primary-setup-under-disk-contention) used a separate memory volume. The Go race detector monitored the producer tests.
+
+The commands use ordinary commits. For the delayed drills, a disposable copy of [the SQLite worker](../../inventory_core/storage.py) slept immediately before `db.commit()` in `private_db`. The pause applied only to writes to an existing `index.db` with `db.total_changes > 0`. Source journals, reads and initialization used normal storage timing.

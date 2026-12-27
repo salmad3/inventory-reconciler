@@ -104,7 +104,11 @@ For concurrent readers on a local filesystem, enable SQLite write-ahead logging 
 
 This operation persists the journal mode. It refuses an absent index or the wrong claims key. Workers keep an idle connection open so independent transactions can share WAL state. Commits use `synchronous=FULL`. Use the SQLite backup API for a live database. Copying the main file alone can omit committed entries. Monitor checkpoint progress, long readers, free space and WAL size. Keep the database, WAL and shared memory on the same local host.
 
-SQLite allows one active writer. Run one gateway per store. For concurrent producers on a busy disk, [test WAL](load/results.md#producer-restarts) with `-commit-groups -warm-workers 1 -admission-wait 1s -commit-wait 5ms` before relying on the queue deadline. Splitting one ledger across stores can hide reuse of a movement ID. Use the [load harness](load/README.md) to test your storage.
+Run one gateway per SQLite store. Splitting a ledger across stores can hide reuse of a movement ID. On a busy disk, [compare receiver commits](load/README.md#receiver-commits) with `-commit-groups -warm-workers 1 -admission-wait 1s -commit-wait 5ms`.
+
+If you need rollback journaling, try adding `-persist-journal`. SQLite clears the journal header after a commit and reuses the file for the next write. Reusing the file can [reduce the time a producer waits for space](load/results.md#producer-restarts). The gateway requires grouped writes and refuses this option on WAL or PostgreSQL. Each writer still uses `synchronous=FULL`.
+
+**Old pages can remain in `index.db-journal`.** Protect it like the database and allow space for the largest transaction. Keep it with the index after a crash so SQLite can recover. To return to the default, restart the gateway without the flag. The setting applies only to that worker’s write connections.
 
 ### Use PostgreSQL
 

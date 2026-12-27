@@ -26,7 +26,7 @@ done
 
 The [durable drill](../durable_load_test.go) gives each identity a separate cursor over the input file and a window of four unconfirmed reviews. When a window fills, the cursor pauses and the receipt clock keeps running. Set `OUTBOX_GROUP` to at least two for this drill. Each watcher starts at two attempts per second and can reach twelve.
 
-The test runs the sender in process so it can discard the first HTTP 201 for every fiftieth ID. The real gateway runs separately over mutual TLS. The audit requires an HTTP 200 for each discarded reply, verifies every receipt against the original bytes and checks the [backlog](results.md#lost-replies) against the window limit.
+The test runs the sender in process and the gateway separately over mutual TLS. For every fiftieth ID the sender discards the first success it sees. A restart can hide the original HTTP 201, so that first success can be HTTP 200. The audit requires all 22 discards, another attempt and an HTTP 200 for each replay. It verifies every receipt against the original bytes and checks the [backlog](results.md#lost-replies) against the window limit.
 
 ## Producer restarts
 
@@ -53,7 +53,18 @@ for groups in 0 1; do
 done
 ```
 
-To test whether a short wait fills the next commit, repeat the grouped run with `LOAD_COMMIT_WAIT=5ms` and `LOAD_ADMISSION=1s`. Compare the [shared disk results](results.md#producer-restarts) with a repeat on your own filesystem.
+To isolate the cost of the rollback journal, hold both waits constant and change only the journal setting. Each run starts with a fresh index. Use the same settings with `PROFILE=durable-faults` to measure receipt latency through a restart and a blocked writer.
+
+```sh
+for journal in delete persist wal; do
+  LOAD_JOURNAL="$journal" LOAD_COMMIT_GROUPS=1 LOAD_WARM=1 \
+    LOAD_COMMIT_WAIT=5ms LOAD_ADMISSION=1s LOAD_TIMINGS=1 \
+    OUTBOX_GROUP=4 OUTBOX_WAIT=50ms OUTBOX_LIMIT=16 \
+    make gateway-load PROFILE=producers PYTHON=python3.12
+done
+```
+
+`delete` uses SQLite’s default rollback journal. `persist` selects [journal reuse](../README.md#configure-the-writer) on every gateway start. It requires grouped writes. Compare the [shared disk results](results.md#producer-restarts) with repeats on your filesystem.
 
 With `LOAD_TIMINGS=1`, the producer log reports handler responses even when the deadline expires. The grouped receiver logs the number of new, verified receipts per commit. A retry that finds an existing receipt adds nothing to this count. The replicated drill reports the same distribution per gateway in `created_per_commit`. A crash can interrupt logging. Use the final receipt audit to check completeness.
 
