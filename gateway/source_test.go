@@ -82,6 +82,42 @@ func TestSourcePressureConfigurations(t *testing.T) {
 	}
 }
 
+func TestSourcePartitionSettings(t *testing.T) {
+	for _, key := range []string{"LOAD_SLOW_PEERS", "LOAD_START_RATE", "LOAD_SLOW_RATE", "LOAD_SOURCE_WINDOW", "LOAD_SPLIT_SOURCES"} {
+		t.Setenv(key, "")
+	}
+	plan, err := sourceSettings("cutover", 16)
+	check(t, err)
+	if plan != (sourcePlan{}) {
+		t.Fatal(plan)
+	}
+	t.Setenv("LOAD_SPLIT_SOURCES", "1")
+	t.Setenv("LOAD_SOURCE_WINDOW", "4")
+	for _, profile := range []string{"outage", "outage-cutover", "partition", "cutover"} {
+		plan, err := sourceSettings(profile, 16)
+		check(t, err)
+		if plan != (sourcePlan{Window: 4, Split: true}) {
+			t.Fatal(plan)
+		}
+	}
+	for _, profile := range []string{"paired", "outbox", "durable-faults"} {
+		if _, err := sourceSettings(profile, 16); err == nil {
+			t.Fatal(profile)
+		}
+	}
+	for _, key := range []string{"LOAD_SLOW_PEERS", "LOAD_START_RATE", "LOAD_SLOW_RATE"} {
+		t.Setenv(key, "1")
+		if _, err := sourceSettings("cutover", 16); err == nil {
+			t.Fatal(key)
+		}
+		t.Setenv(key, "")
+	}
+	t.Setenv("LOAD_SOURCE_WINDOW", "17")
+	if _, err := sourceSettings("cutover", 16); err == nil {
+		t.Fatal("accepted oversized window")
+	}
+}
+
 func TestSourceCohortsCountBeforeRecovery(t *testing.T) {
 	s := sourcePlan{Peers: 1, Ceiling: 1}
 	latency := make([]time.Duration, participants*2)

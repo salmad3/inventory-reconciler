@@ -272,31 +272,48 @@ func TestBlackoutOverlapKeepsTheSameTail(t *testing.T) {
 }
 
 type flowWindow struct {
-	Due         int `json:"due"`
-	Durable     int `json:"durable"`
-	Confirmed   int `json:"confirmed"`
-	Outstanding int `json:"outstanding"`
+	Due            int   `json:"due"`
+	Dispatched     int   `json:"dispatched"`
+	AtSource       int   `json:"at_source"`
+	OldestSourceMS int64 `json:"oldest_source_ms"`
+	Durable        int   `json:"durable"`
+	Confirmed      int   `json:"confirmed"`
+	Outstanding    int   `json:"outstanding"`
 }
 
 // Count completions in wall time, independently of the arrival cohorts.
 // Keep the drain after arrivals end. A repeated POST is still one review.
-func deliveryFlow(rate int, durable, replies []time.Duration) []flowWindow {
+func deliveryFlow(rate int, dispatch, durable, replies []time.Duration) []flowWindow {
 	var windows []flowWindow
 	const width = 5 * time.Second
+	arrival := func(i int) time.Duration { return time.Duration(i) * time.Second / time.Duration(rate) }
 	for i, latency := range replies {
-		due := time.Duration(i) * time.Second / time.Duration(rate)
-		saved, received := due+durable[i], due+latency
-		for len(windows) <= int(max(saved, received)/width) {
+		due := arrival(i)
+		sent, saved, received := due+dispatch[i], due+durable[i], due+latency
+		for len(windows) <= int(max(sent, saved, received)/width) {
 			windows = append(windows, flowWindow{})
 		}
 		windows[due/width].Due++
+		windows[sent/width].Dispatched++
 		windows[saved/width].Durable++
 		windows[received/width].Confirmed++
 	}
-	pending := 0
+	// Cursors may overtake each other. Advance only past rows that
+	// have actually left the source before this interval ends.
+	var arrived, dispatched, confirmed, oldest int
 	for i, w := range windows {
-		pending += w.Due - w.Confirmed
-		windows[i].Outstanding = pending
+		arrived += w.Due
+		dispatched += w.Dispatched
+		confirmed += w.Confirmed
+		windows[i].Outstanding = arrived - confirmed
+		windows[i].AtSource = arrived - dispatched
+		end := time.Duration(i+1) * width
+		for oldest < arrived && arrival(oldest)+dispatch[oldest] < end {
+			oldest++
+		}
+		if oldest < arrived {
+			windows[i].OldestSourceMS = (end - arrival(oldest)).Milliseconds()
+		}
 	}
 	return windows
 }

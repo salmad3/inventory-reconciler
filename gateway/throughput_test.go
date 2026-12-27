@@ -10,10 +10,10 @@ func TestFlowCountsCompletionTimeAndDrain(t *testing.T) {
 	// Four arrivals per two seconds. A reply at exactly five seconds
 	// belongs to the next interval. Replies need not follow source order.
 	sec := time.Second
-	group := deliveryFlow(2, []time.Duration{0, 0, 4 * sec, 0}, []time.Duration{12 * sec, sec, 4 * sec, 0})
+	group := deliveryFlow(2, []time.Duration{0, 0, 4 * sec, 0}, []time.Duration{0, 0, 4 * sec, 0}, []time.Duration{12 * sec, sec, 4 * sec, 0})
 	want := []flowWindow{
-		{Due: 4, Durable: 3, Confirmed: 2, Outstanding: 2},
-		{Durable: 1, Confirmed: 1, Outstanding: 1},
+		{Due: 4, Dispatched: 3, AtSource: 1, OldestSourceMS: 4000, Durable: 3, Confirmed: 2, Outstanding: 2},
+		{Dispatched: 1, Durable: 1, Confirmed: 1, Outstanding: 1},
 		{Confirmed: 1},
 	}
 	if len(group) != len(want) {
@@ -22,6 +22,26 @@ func TestFlowCountsCompletionTimeAndDrain(t *testing.T) {
 	for i, w := range want {
 		if group[i] != w {
 			t.Fatalf("interval %d got %+v want %+v", i, group[i], w)
+		}
+	}
+}
+
+func TestFlowCountsBlockedSourceAcrossDrain(t *testing.T) {
+	// A single stalled identity can keep falling behind while others
+	// dispatch immediately. One other review arrives on the boundary.
+	lag := []time.Duration{0, 11 * time.Second, 0, 0, 0, 6 * time.Second}
+	got := deliveryFlow(1, lag, lag, lag)
+	want := []flowWindow{
+		{Due: 5, Dispatched: 4, AtSource: 1, OldestSourceMS: 4000, Durable: 4, Confirmed: 4, Outstanding: 1},
+		{Due: 1, AtSource: 2, OldestSourceMS: 9000, Outstanding: 2},
+		{Dispatched: 2, Durable: 2, Confirmed: 2},
+	}
+	if len(got) != len(want) {
+		t.Fatal(got)
+	}
+	for i, w := range want {
+		if got[i] != w {
+			t.Fatalf("interval %d got %+v want %+v", i, got[i], w)
 		}
 	}
 }

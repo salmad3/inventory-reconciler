@@ -529,6 +529,8 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 	}
 	if constrained(p.name) {
 		report["sources"] = plan.cohorts(p, latencies)
+	} else if partitioned(p.name) {
+		report["source_settings"] = plan
 	}
 	if durableFaults {
 		if discarded != count/lossInterval || discarded == 0 {
@@ -555,7 +557,7 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 		t.Fatal("accepted backlog exceeded sender capacity")
 	}
 	report["backlog"] = backlog
-	report["flow_5s"] = deliveryFlow(p.rate, duration, latencies)
+	report["flow_5s"] = deliveryFlow(p.rate, dispatch, duration, latencies)
 	if len(faults) > 0 {
 		report["events"] = faults
 	}

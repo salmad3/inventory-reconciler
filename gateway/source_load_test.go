@@ -21,6 +21,8 @@ type sourcePlan struct {
 
 func sourceSettings(profile string, limit int) (sourcePlan, error) {
 	var plan sourcePlan
+	pressure := constrained(profile)
+	source := pressure || partitioned(profile)
 	for _, setting := range []struct {
 		name                string
 		value               *int
@@ -37,7 +39,8 @@ func sourceSettings(profile string, limit int) (sourcePlan, error) {
 			continue
 		}
 		n, err := strconv.Atoi(raw)
-		if err != nil || n < setting.low || n > setting.high || !constrained(profile) {
+		allowed := pressure || (source && setting.name == "LOAD_SOURCE_WINDOW")
+		if err != nil || n < setting.low || n > setting.high || !allowed {
 			return sourcePlan{}, errors.New("invalid pressure setting: " + setting.name)
 		}
 		*setting.value = n
@@ -46,13 +49,13 @@ func sourceSettings(profile string, limit int) (sourcePlan, error) {
 		return sourcePlan{}, errors.New("start rate exceeds pressure ceiling")
 	}
 	if raw := os.Getenv("LOAD_SPLIT_SOURCES"); raw != "" {
-		if !constrained(profile) || raw != "1" {
-			return sourcePlan{}, errors.New("expected LOAD_SPLIT_SOURCES=1 in pressure drill")
+		if !source || raw != "1" {
+			return sourcePlan{}, errors.New("expected LOAD_SPLIT_SOURCES=1 in pressure or partition drill")
 		}
 		plan.Split = true
 	}
-	if !constrained(profile) {
-		return sourcePlan{}, nil
+	if !pressure {
+		return sourcePlan{Window: plan.Window, Split: plan.Split}, nil
 	}
 	return plan, nil
 }
