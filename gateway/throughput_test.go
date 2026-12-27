@@ -1,0 +1,57 @@
+package main
+
+import (
+	"math/rand/v2"
+	"testing"
+	"time"
+)
+
+func TestFlowCountsCompletionTimeAndDrain(t *testing.T) {
+	// Four arrivals per two seconds. A reply at exactly five seconds
+	// belongs to the next interval. Replies need not follow source order.
+	sec := time.Second
+	group := deliveryFlow(2, []time.Duration{0, 0, 4 * sec, 0}, []time.Duration{12 * sec, sec, 4 * sec, 0})
+	want := []flowWindow{
+		{Due: 4, Durable: 3, Confirmed: 2, Outstanding: 2},
+		{Durable: 1, Confirmed: 1, Outstanding: 1},
+		{Confirmed: 1},
+	}
+	if len(group) != len(want) {
+		t.Fatal(group)
+	}
+	for i, w := range want {
+		if group[i] != w {
+			t.Fatalf("interval %d got %+v want %+v", i, group[i], w)
+		}
+	}
+}
+
+func TestBacklogFloorRespectsPercentileRank(t *testing.T) {
+	for _, tc := range []struct {
+		count, peak, rate int
+		floor             float64
+	}{
+		{7200, 2939, 48, 59708.33},
+		{100, 2, 1, 0},
+		{99, 2, 1, 1000},
+		{200, 4, 2, 500},
+		{200, 0, 2, 0},
+	} {
+		if got := backlogFloor(tc.count, tc.peak, tc.rate); got != tc.floor {
+			t.Fatalf("case %+v got %v", tc, got)
+		}
+	}
+	// Check schedules with arbitrary overtaking and a partial last second.
+	rng := rand.New(rand.NewPCG(11, 73))
+	for n := 1; n <= 500; n++ {
+		p := stage{"pressure", 12, 1 + rng.IntN(80)}
+		latencies := make([]time.Duration, min(n, p.seconds*p.rate))
+		for i := range latencies {
+			latencies[i] = time.Duration(rng.IntN(9_000)) * time.Millisecond
+		}
+		m := backlogReport(p, 16, nil, make([]time.Duration, len(latencies)), latencies)
+		if m["floor_p99_ms"].(float64) > percentile(latencies, .99) {
+			t.Fatal(m)
+		}
+	}
+}

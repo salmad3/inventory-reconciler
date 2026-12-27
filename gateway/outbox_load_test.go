@@ -553,6 +553,7 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 		t.Fatal("accepted backlog exceeded sender capacity")
 	}
 	report["backlog"] = backlog
+	report["flow_5s"] = deliveryFlow(p.rate, duration, latencies)
 	if len(faults) > 0 {
 		report["events"] = faults
 	}

@@ -271,6 +271,45 @@ func TestBlackoutOverlapKeepsTheSameTail(t *testing.T) {
 	}
 }
 
+type flowWindow struct {
+	Due         int `json:"due"`
+	Durable     int `json:"durable"`
+	Confirmed   int `json:"confirmed"`
+	Outstanding int `json:"outstanding"`
+}
+
+// Count completions in wall time, independently of the arrival cohorts.
+// Keep the drain after arrivals end. A repeated POST is still one review.
+func deliveryFlow(rate int, durable, replies []time.Duration) []flowWindow {
+	var windows []flowWindow
+	const width = 5 * time.Second
+	for i, latency := range replies {
+		due := time.Duration(i) * time.Second / time.Duration(rate)
+		saved, received := due+durable[i], due+latency
+		for len(windows) <= int(max(saved, received)/width) {
+			windows = append(windows, flowWindow{})
+		}
+		windows[due/width].Due++
+		windows[saved/width].Durable++
+		windows[received/width].Confirmed++
+	}
+	pending := 0
+	for i, w := range windows {
+		pending += w.Due - w.Confirmed
+		windows[i].Outstanding = pending
+	}
+	return windows
+}
+
+// At most floor(N/100) reviews can exceed the nearest-rank p99. Even
+// if those are the oldest outstanding reviews, the rest span at least
+// this many arrival intervals. No FIFO assumption is necessary.
+func backlogFloor(count, peak, rate int) float64 {
+	intervals := max(0, peak-count/100-1)
+	minimum := time.Duration(intervals) * time.Second / time.Duration(rate)
+	return math.Round(float64(minimum)/1e4) / 100
+}
+
 // Follow the same review through both sides of admission. A delayed producer
 // can leave input upstream even while the durable outbox remains small.
 func backlogReport(p stage, limit int, senders []*loadSender, durable, replies []time.Duration) map[string]any {
@@ -289,10 +328,12 @@ func backlogReport(p stage, limit int, senders []*loadSender, durable, replies [
 	}
 	due := make([]time.Duration, len(replies))
 	peak := func(a, b []time.Duration) int { return slices.Max(awaitingReceipts(p, a, b)) }
+	outstanding := peak(due, replies)
 	return map[string]any{
 		"per_outbox": limit, "total_limit": limit * len(senders),
 		"peak_upstream_1s": peak(due, durable), "peak_accepted_1s": peak(durable, replies),
-		"peak_outstanding_1s": peak(due, replies),
+		"peak_outstanding_1s": outstanding,
+		"floor_p99_ms":        backlogFloor(len(replies), outstanding, p.rate),
 		"deferred_reviews":    deferred, "full_attempts": full,
 		"after_enqueue_p99_ms": percentile(after, .99), "clock_overlap": overlap,
 	}
