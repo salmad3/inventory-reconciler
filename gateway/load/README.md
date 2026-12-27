@@ -106,7 +106,7 @@ The receipt clock starts at scheduled arrival and stops when the sender validate
 | Field | Interpretation |
 | --- | --- |
 | `receipt_p99_ms` | Time to a verified reply at the 99th percentile across all scheduled reviews. |
-| `flow_5s` | Counts due, durably queued and confirmed in each five-second interval, followed by the outstanding count at its end. Includes the drain after the last arrival. |
+| `flow_5s` | Reviews due, dispatched to producers, durably queued and confirmed per interval. The report continues through the drain. |
 | `backlog.floor_p99_ms` | Lowest possible p99 given the sampled peak of outstanding reviews and the spacing between arrivals. |
 | `writer_5s` | Samples of active PostgreSQL sessions. Look for file growth (`extend`), relation reads and writes (`relation_io`), log writes and syncs (`wal_io`), locks and synchronous replication waits. |
 | `primary_setup_ms` | Time to prepare a fresh primary data directory before server startup, including any [staging](../../docs/verification.md#primary-setup-under-disk-contention). |
@@ -136,9 +136,22 @@ The harness retains uncommitted rows and retries for up to two minutes per batch
 
 The harness samples the backlog once per second during scheduled arrivals. It reports separate peaks for reviews still upstream, accepted reviews awaiting replies and all outstanding reviews. The peaks can occur at different times. Each enqueue checks the limit, including held reviews. In `backlog`, `deferred_reviews` counts the rows still waiting at the first capacity refusal in each batch. `full_attempts` counts every refusal.
 
-To locate a stall, find the first interval in `flow_5s` where confirmations fall behind arrivals. Compare it with `writer_5s` and `sender_timings`. Several sessions can be waiting at one sample, so these counts cannot tell you how many seconds a particular review waited. Use `cohorts_5s` to see how long reviews **due** in that interval took to finish.
+Find the first interval in `flow_5s` where confirmations fall behind arrivals. At each boundary, `outstanding` counts reviews without a verified reply. Look at `at_source` for the number still waiting for dispatch and `oldest_source_ms` for the longest such wait. Dispatch hands work to the producer. The source must retain it until durable enqueue succeeds.
 
-For a storage comparison, point `LAB_STORAGE_ROOT` at an absolute, owner-only directory on a second filesystem. Set `LAB_STORAGE` to `bootstrap` for primary setup only, `writer` for the primary, `followers` for both standbys, `database` for all PostgreSQL data or `senders` for the journals. Leave it unset for shared storage. Each run uses fresh directories.
+Compare that interval with `writer_5s` and `sender_timings`. Several sessions can be waiting at one sample. Use `cohorts_5s` to see how long reviews due in that interval took to finish.
+
+For a [storage comparison](results.md#database-and-sender-storage), point `LAB_STORAGE_ROOT` at an absolute, owner-only directory on a second filesystem. Leave `LAB_STORAGE` unset for shared storage. The lab creates fresh directories on each run and keeps each node on its original filesystem after promotion.
+
+| `LAB_STORAGE` | Files on the second filesystem |
+| --- | --- |
+| `bootstrap` | Temporary files for primary setup |
+| `writer` | Original primary |
+| `candidate` | First synchronous standby |
+| `pair` | Original primary and first synchronous standby |
+| `followers` | Both standbys |
+| `database` | All three database nodes |
+| `senders` | Sender journals |
+| `all` | All three database nodes and sender journals |
 
 ### Source isolation and delivery capacity
 
@@ -158,6 +171,14 @@ Keep the replicated settings above. These runs use the same original arrival clo
 ```
 
 In the short runs a single sender can attempt one review per second. A shared reader must hand off each record before dispatching the next. Independent readers use separate cursors into the same synthetic input, so a full queue blocks only its own cursor. Compare `sources.other_p99_ms` with `sources.paced_p99_ms` for the constrained sender.
+
+To test the same risk during failover, keep the window fixed and change only how the reader dispatches reviews. These drills keep the normal sender rates.
+
+```sh
+LOAD_SOURCE_WINDOW=4 make gateway-load PROFILE=outage-cutover PYTHON=python3.12
+LOAD_SOURCE_WINDOW=4 LOAD_SPLIT_SOURCES=1 \
+  make gateway-load PROFILE=outage-cutover PYTHON=python3.12
+```
 
 Retain a separate position for each source. A single blocking loop writing to multiple pipes can still stall every sender.
 
