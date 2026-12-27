@@ -438,11 +438,68 @@ func loadJournal(t *testing.T, s *site) string {
 	}
 }
 
+// An open-loop source offers every scheduled arrival, even when all
+// previous attempts are still waiting for the receiver.
+func (d *service) openLoop(t *testing.T, clients []*http.Transport, input *bufio.Reader, samples []deliverySample, stages []stage, mode string, start time.Time) (totalBytes, maxActive int) {
+	t.Helper()
+	base := "https://" + d.addr
+	replay := mode == "backlog" || mode == "pause"
+	done := make(chan struct{}, 256)
+	var at, active int
+	planned := start
+	for _, p := range stages {
+		for j := range p.rate * p.seconds {
+			data, err := input.ReadBytes('\n')
+			check(t, err)
+			data = bytes.TrimSuffix(data, []byte{'\n'})
+			totalBytes += len(data)
+			when := planned.Add(time.Duration(j) * time.Second / time.Duration(p.rate))
+			time.Sleep(time.Until(when))
+			d.fault(t, p, j)
+			for len(done) > 0 {
+				<-done
+				active--
+			}
+			i := at
+			at++
+			samples[i].lag = time.Since(when)
+			if active >= cap(done) {
+				samples[i].shed = true
+				samples[i].elapsed = samples[i].lag
+				continue
+			}
+			active++
+			maxActive = max(active, maxActive)
+			go func() {
+				defer func() { done <- struct{}{} }()
+				ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+				defer cancel()
+				retry := mode == "soak" || mode == "faults"
+				client := clients[i%participants]
+				if mode == "churn" {
+					client = transport(client.TLSClientConfig.Clone())
+					defer client.CloseIdleConnections()
+				}
+				samples[i].send(ctx, client, base, i+1, data, retry, retry || replay)
+				samples[i].elapsed = time.Since(when)
+			}()
+		}
+		planned = planned.Add(time.Duration(p.seconds) * time.Second)
+		t.Logf("offered %s, %d outstanding", p.name, active)
+	}
+	for ; active > 0; active-- {
+		<-done
+	}
+	return totalBytes, maxActive
+}
+
 func TestGatewayLoad(t *testing.T) {
 	mode := os.Getenv("GATEWAY_LOAD")
 	if mode == "" {
 		t.Skip("set GATEWAY_LOAD for the isolated capacity test")
 	}
+	window, err := submitWindow(mode, os.Getenv("LOAD_SUBMIT_WINDOW"))
+	check(t, err)
 	replay := mode == "backlog" || mode == "pause"
 	stages := schedule(mode)
 	if len(stages) == 0 && mode != "producers" {
@@ -504,55 +561,19 @@ func TestGatewayLoad(t *testing.T) {
 	for i, dir := range identities {
 		clients[i] = sender(t, dir)
 	}
-	base := "https://" + d.addr
 	samples := make([]deliverySample, count)
-	done := make(chan struct{}, 256)
-	var at, active, maxActive int
-	totalBytes := 0
-	start := time.Now()
-	planned := start
-	for _, p := range stages {
-		for j := range p.rate * p.seconds {
-			data, err := input.ReadBytes('\n')
-			check(t, err)
-			data = bytes.TrimSuffix(data, []byte{'\n'})
-			totalBytes += len(data)
-			when := planned.Add(time.Duration(j) * time.Second / time.Duration(p.rate))
-			time.Sleep(time.Until(when))
-			d.fault(t, p, j)
-			for len(done) > 0 {
-				<-done
-				active--
-			}
-			i := at
-			at++
-			samples[i].lag = time.Since(when)
-			if active >= cap(done) {
-				samples[i].shed = true
-				samples[i].elapsed = samples[i].lag
-				continue
-			}
-			active++
-			maxActive = max(active, maxActive)
-			go func() {
-				defer func() { done <- struct{}{} }()
-				ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-				defer cancel()
-				retry := mode == "soak" || mode == "faults"
-				client := clients[i%participants]
-				if mode == "churn" {
-					client = transport(client.TLSClientConfig.Clone())
-					defer client.CloseIdleConnections()
-				}
-				samples[i].send(ctx, client, base, i+1, data, retry, retry || replay)
-				samples[i].elapsed = time.Since(when)
-			}()
-		}
-		planned = planned.Add(time.Duration(p.seconds) * time.Second)
-		t.Logf("offered %s, %d outstanding", p.name, active)
+	var totalBytes, maxActive int
+	var offsets []int64
+	if window > 0 {
+		offsets, err = sourceOffsets(input, count)
+		check(t, err)
 	}
-	for ; active > 0; active-- {
-		<-done
+	start := loadStart(t)
+	if window > 0 {
+		totalBytes = int(offsets[count]) - count
+		maxActive = d.windowed(t, clients, messages, offsets, samples, window, start)
+	} else {
+		totalBytes, maxActive = d.openLoop(t, clients, input, samples, stages, mode, start)
 	}
 	elapsed := time.Since(start)
 	// Joining a delayed lock helper during the arrival loop would pause
@@ -582,7 +603,7 @@ func TestGatewayLoad(t *testing.T) {
 	}
 	report := map[string]any{"profile": mode, "alternate_volume": storage.volume, "journal": journal, "platform": runtime.GOOS + "/" + runtime.GOARCH,
 		"go": runtime.Version(), "peers": participants, "wall_s": math.Round(elapsed.Seconds()*100) / 100,
-		"max_outstanding": maxActive, "bytes": totalBytes, "checks": evidence,
+		"submit_window": window, "max_outstanding": maxActive, "bytes": totalBytes, "checks": evidence,
 		"stages": summaries, "total": summarize(samples)}
 	if replay {
 		report["replay"] = d.replay(t, clients, messages, replies)

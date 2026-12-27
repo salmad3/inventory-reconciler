@@ -360,7 +360,7 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 	if d.lab != nil && os.Getenv("LOAD_TIMINGS") == "1" {
 		d.lab.change(t, "sample")
 	}
-	start := time.Now()
+	start := loadStart(t)
 	admissions := make(chan error, 1)
 	go func() {
 		if plan.Split {

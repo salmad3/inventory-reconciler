@@ -153,6 +153,7 @@ func post(ctx context.Context, rt http.RoundTripper, target, id string, data []b
 // this floor all attempts can expire before a short restart completes.
 const (
 	maxAttempts   = 6
+	submitBudget  = 40 * time.Second
 	attemptBudget = 17 * time.Second
 )
 
@@ -170,7 +171,7 @@ func deliver(ctx context.Context, rt http.RoundTripper, base, id string, data []
 	if !validMessage(id) || len(data) == 0 || len(data) > maxBody {
 		return acknowledgment{}, errors.New("invalid message ID or size")
 	}
-	budget, stop := context.WithTimeout(ctx, 40*time.Second)
+	budget, stop := context.WithTimeout(ctx, submitBudget)
 	defer stop()
 	var admissionDelay time.Duration
 	for n := 0; ; n++ {
