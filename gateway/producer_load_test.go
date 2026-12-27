@@ -44,12 +44,17 @@ func (d *service) measureProducers(t *testing.T, identities []string, messages i
 	sources := make([]source, participants)
 	defer func() {
 		cancel()
+		exits := map[int]int{}
 		for i := range sources {
 			s := &sources[i]
 			if s.producer != nil && s.producer.Process != nil && s.producer.ProcessState == nil {
 				_ = s.producer.Wait()
 			}
+			if s.producer != nil && s.producer.ProcessState != nil {
+				exits[s.producer.ProcessState.ExitCode()]++
+			}
 		}
+		t.Log("producer exits after restart", exits)
 	}()
 	for peer, dir := range identities {
 		s := &sources[peer]
@@ -83,6 +88,7 @@ func (d *service) measureProducers(t *testing.T, identities []string, messages i
 			launch()
 		}
 	}
+	t.Log("time to start drains", time.Since(start))
 	for i := range sources {
 		sources[i].drain.start(t, d)
 		defer sources[i].drain.stop(t, true)

@@ -236,6 +236,7 @@ type deliverySample struct {
 	elapsed, lag time.Duration
 	responses    []int
 	discarded    int
+	shed         bool
 }
 
 func (s *deliverySample) send(ctx context.Context, tr *http.Transport, base string, i int, data []byte, retries, loss bool) {
@@ -279,7 +280,7 @@ func percentile(values []time.Duration, q float64) float64 {
 
 func summarize(samples []deliverySample) map[string]any {
 	var success, all, lag []time.Duration
-	var discarded, retries, shed int
+	var discarded, retries, shed, unattempted, uncertain, exhausted int
 	counts := map[int]int{}
 	perPeer := [participants]int{}
 	for i, r := range samples {
@@ -292,16 +293,25 @@ func summarize(samples []deliverySample) map[string]any {
 		for _, status := range r.responses {
 			counts[status]++
 		}
-		if len(r.responses) == 0 {
+		switch {
+		case r.shed:
 			shed++
-		} else {
-			retries += len(r.responses) - 1
+		case len(r.responses) == 0:
+			unattempted++
+		case r.receipt == "":
+			uncertain++
+			if len(r.responses) == maxAttempts {
+				exhausted++
+			}
 		}
+		retries += max(0, len(r.responses)-1)
 		discarded += r.discarded
 	}
 	return map[string]any{
 		"scheduled": len(samples), "ack": len(success), "responses": counts, "retries": retries,
-		"client_shed": shed, "discarded_replies": discarded, "dispatch_p99_ms": percentile(lag, .99),
+		"client_shed": shed, "unattempted": unattempted,
+		"attempted_unconfirmed": uncertain, "attempts_exhausted": exhausted,
+		"discarded_replies": discarded, "dispatch_p99_ms": percentile(lag, .99),
 		"ack_p50_ms": percentile(success, .50), "ack_p95_ms": percentile(success, .95),
 		"ack_p99_ms": percentile(success, .99), "all_p99_ms": percentile(all, .99),
 		"ack_min_peer": slices.Min(perPeer[:]), "ack_max_peer": slices.Max(perPeer[:]),
@@ -468,6 +478,7 @@ func TestGatewayLoad(t *testing.T) {
 			at++
 			samples[i].lag = time.Since(when)
 			if active >= cap(done) {
+				samples[i].shed = true
 				samples[i].elapsed = samples[i].lag
 				continue
 			}
@@ -522,6 +533,11 @@ func TestGatewayLoad(t *testing.T) {
 		"stages": summaries, "total": summarize(samples)}
 	if replay {
 		report["replay"] = d.replay(t, clients, messages, replies)
+	} else if mode == "faults" && slices.Contains(replies, "") {
+		// Recovery is diagnostic. Keep the original failure visible even
+		// if the receiver is too slow to finish the second audit.
+		t.Log("before replay", report["total"], string(evidence))
+		report["replay"] = d.replay(t, clients, messages, slices.Clone(replies))
 	}
 	raw, err := json.Marshal(report)
 	check(t, err)
@@ -536,7 +552,7 @@ func TestGatewayLoad(t *testing.T) {
 			}
 		}
 		if pending != 0 {
-			t.Errorf("%d submissions remain unconfirmed", pending)
+			t.Errorf("%d submissions unconfirmed in the required pass", pending)
 		}
 	}
 	for _, sample := range samples {
@@ -552,5 +568,24 @@ func checkResponse(t *testing.T, code int) {
 	case 0, 200, 201, 429, 503:
 	default:
 		t.Fatalf("unexpected response %d", code)
+	}
+}
+
+func TestLoadSeparatesShedAndUnconfirmed(t *testing.T) {
+	samples := []deliverySample{
+		{receipt: "ok", responses: []int{201}},
+		{responses: []int{0, 429, 429, 429, 429, 429}},
+		{responses: []int{201}, discarded: 1},
+		{shed: true},
+		{},
+	}
+	got := summarize(samples)
+	for field, want := range map[string]int{
+		"scheduled": 5, "ack": 1, "client_shed": 1, "unattempted": 1,
+		"attempted_unconfirmed": 2, "attempts_exhausted": 1, "retries": 5,
+	} {
+		if got[field] != want {
+			t.Errorf("%s = %v, want %d", field, got[field], want)
+		}
 	}
 }
