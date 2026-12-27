@@ -932,6 +932,8 @@ class Streaming(TestCase):
                     "replica",
                     "wal_io",
                     "wal_lock",
+                    "extend",
+                    "relation_io",
                     "lock",
                     "other_io",
                     "other",

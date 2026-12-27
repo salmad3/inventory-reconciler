@@ -357,10 +357,12 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 	var sample pressureSample
 	var faults []map[string]any
 	pressureEvents := map[int]string{3: "load_start", 10: "senders_down", 17: "senders_up", 24: "load_join", 26: "first_down", 28: "first_up", 34: "lock_start", 42: "lock_join", 46: "rotate", 48: "check"}
+	// A synchronized start can be minutes away. Start the sampler only
+	// after that wait so its first interval covers the scheduled arrivals.
+	start := loadStart(t)
 	if d.lab != nil && os.Getenv("LOAD_TIMINGS") == "1" {
 		d.lab.change(t, "sample")
 	}
-	start := loadStart(t)
 	admissions := make(chan error, 1)
 	go func() {
 		if plan.Split {

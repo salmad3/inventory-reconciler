@@ -54,8 +54,10 @@ class WaitSampler:
     sql = """
         SELECT CASE
             WHEN wait_event_type='IPC' AND wait_event='SyncRep' THEN 'replica'
-            WHEN wait_event_type='IO' AND wait_event IN ('WALSync','WALWrite') THEN 'wal_io'
-            WHEN wait_event_type='LWLock' AND wait_event='WALWrite' THEN 'wal_lock'
+            WHEN wait_event_type='IO' AND lower(wait_event) IN ('walsync','walwrite') THEN 'wal_io'
+            WHEN wait_event_type='LWLock' AND lower(wait_event)='walwrite' THEN 'wal_lock'
+            WHEN wait_event_type='IO' AND wait_event='DataFileExtend' THEN 'extend'
+            WHEN wait_event_type='IO' AND wait_event IN ('DataFileRead','DataFileWrite') THEN 'relation_io'
             WHEN wait_event_type='Lock' THEN 'lock'
             WHEN wait_event_type='IO' THEN 'other_io'
             WHEN wait_event IS NULL THEN 'running'

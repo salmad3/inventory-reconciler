@@ -16,7 +16,7 @@ from inventory_core.postgres import DeliveryLock, RetryTransaction, Session, set
 from inventory_core.receiver import Unavailable, admin, handle, receive, stream_reviews
 from inventory_core.storage import InvalidStore, StoreFault
 from tests.cases import ident, review
-from tests.cluster import wait_for
+from tests.cluster import WaitSampler, wait_for
 from tests.pgstore import fresh
 from tests.test_receiver import MESSAGE, PARTNER, PIN, provision
 
@@ -88,6 +88,30 @@ class Postgres(TestCase):
 
     def send(self, pair):
         return receive(self.root, PIN, *pair)
+
+    def test_wait_samples_distinguish_log_flushes_and_relation_growth(self):
+        events = """WITH pg_stat_activity AS (
+            SELECT 'reviewer' AS usename, 'active' AS state, * FROM (VALUES
+                ('IO','WalSync'), ('IO','WalWrite'), ('IO','WALSync'), ('IO','WALWrite'),
+                ('LWLock','WALWrite'), ('LWLock','WalWrite'), ('IO','DataFileExtend'),
+                ('IO','DataFileRead'), ('IO','DataFileWrite'), ('IO','other'),
+                ('Lock','relation'), ('IPC','SyncRep')
+            ) AS events(wait_event_type,wait_event)
+        ) """
+        with closing(Session(self.config)) as session, session.transaction(False) as db:
+            counts = dict(db.execute(events + WaitSampler.sql).fetchall())
+        self.assertEqual(
+            counts,
+            dict(
+                wal_io=4,
+                wal_lock=2,
+                extend=1,
+                relation_io=2,
+                other_io=1,
+                lock=1,
+                replica=1,
+            ),
+        )
 
     def test_provisioning_budget_does_not_apply_to_delivery(self):
         with (
