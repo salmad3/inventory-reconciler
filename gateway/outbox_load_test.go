@@ -72,6 +72,8 @@ type loadSender struct {
 	dir            string
 	box            *outbox
 	cmd            *exec.Cmd
+	stopWatch      func()
+	dropped        map[string]bool
 }
 
 func (s *loadSender) start(t *testing.T, d *service) {
@@ -99,6 +101,11 @@ func (s *loadSender) start(t *testing.T, d *service) {
 
 func (s *loadSender) stop(t *testing.T, kill bool) {
 	t.Helper()
+	if stop := s.stopWatch; stop != nil {
+		s.stopWatch = nil
+		stop()
+		return
+	}
 	if s.cmd == nil {
 		return
 	}
@@ -316,6 +323,13 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 	groupWait := loadGroupWait(t)
 	size, err := loadGroupSize()
 	check(t, err)
+	durableFaults := p.name == "durable-faults"
+	if durableFaults {
+		plan = sourcePlan{Window: 4, Peers: participants, Ceiling: 12, Start: 2, Split: true}
+		if size == 1 {
+			t.Fatal("durable-faults requires OUTBOX_GROUP greater than one")
+		}
+	}
 	senders := make([]*loadSender, len(ids))
 	origin := "https://" + d.addr
 	count := p.seconds * p.rate
@@ -350,7 +364,11 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 		}
 		senders[i] = s
 		t.Cleanup(func() { s.stop(t, true) })
-		s.start(t, d)
+		if durableFaults {
+			s.watchLoss(t, origin, count)
+		} else {
+			s.start(t, d)
+		}
 		width, buffer := size, groupSize
 		if plan.Window > 0 {
 			box, err = box.producerWindow(plan.Window)
@@ -392,6 +410,10 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 		check(t, waitUntil(ctx, start.Add(time.Duration(at)*time.Second)))
 		// Never poll the queues in the intervention loop. A local fsync can
 		// otherwise postpone the outages this test is trying to measure.
+		if durableFaults {
+			stage, tick := faultStage(at)
+			d.fault(t, stage, tick)
+		}
 		if d.lab != nil && events[at] != "" {
 			d.lab.intervene(t, d, senders, events[at], start)
 			// Same isolation period and receipt comparison. Only remove the
@@ -442,6 +464,9 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 			faults = append(faults, map[string]any{"action": action, "start_ms": begin.Milliseconds(), "end_ms": time.Since(start).Milliseconds()})
 		}
 	}
+	if durableFaults {
+		d.joinLock(t)
+	}
 	check(t, <-admissions)
 	producers.Wait()
 	check(t, ctx.Err())
@@ -474,12 +499,18 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 	latencies := make([]time.Duration, count)
 	final := make([]time.Duration, count)
 	retried := make([]bool, count)
-	attempts := 0
+	attempts, discarded := 0, 0
 	for i := range count {
 		e, err := senders[i%len(senders)].box.get(uuid(i+1), false)
 		check(t, err)
 		if e.State != "confirmed" || !(e.Code == 200 || e.Code == 201) || len(e.Body) != 0 {
 			t.Fatal("unexpected durable state")
+		}
+		if senders[i%len(senders)].dropped[e.ID] {
+			if e.Code != 200 || e.Attempts < 2 {
+				t.Fatal("missing replay for discarded receipt", i)
+			}
+			discarded++
 		}
 		due := start.Add(time.Duration(i) * time.Second / time.Duration(p.rate))
 		latencies[i] = time.UnixMicro(e.ReceivedAt).Sub(due)
@@ -532,6 +563,13 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 	}
 	if constrained(p.name) {
 		report["sources"] = plan.cohorts(p, latencies)
+	}
+	if durableFaults {
+		if discarded == 0 {
+			t.Fatal("no lost reply exercised")
+		}
+		report["discarded_replies"] = discarded
+		report["source_settings"] = plan
 	}
 	report["storage_wait_ms"] = wait.Milliseconds()
 	report["adaptive"] = loadAdaptive(t)

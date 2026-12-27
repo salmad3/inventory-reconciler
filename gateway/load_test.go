@@ -60,6 +60,8 @@ func schedule(mode string) []stage {
 		return []stage{{mode, seconds, rate}}
 	case "smoke":
 		return []stage{{"smoke", 3, 15}}
+	case "durable-faults":
+		return []stage{{mode, 35, 32}}
 	case "faults":
 		return []stage{{"crash", 12, 32}, {"writer_lock", 15, 32}, {"recovery", 8, 32}}
 	case "soak":
@@ -480,7 +482,7 @@ func TestGatewayLoad(t *testing.T) {
 		d.measureProducers(t, identities, messages, journal)
 		return
 	}
-	if mode == "outbox" || mode == "contention" || lab != nil {
+	if mode == "outbox" || mode == "durable-faults" || mode == "contention" || lab != nil {
 		d.measureOutboxes(t, stages[0], identities, messages, journal)
 		return
 	}
