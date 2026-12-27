@@ -62,6 +62,27 @@ In D, moving the synchronous standby alone reduced observations of sessions wait
 
 At second 150 on shared storage, 2,752 of the 2,860 reviews without a reply still awaited dispatch. The oldest had waited 69.02 seconds. With the synchronous pair in memory, the oldest wait across all five-second samples was 4.19 seconds. Check the [source age](README.md#read-the-timing-report) alongside the durable queue size before adding capacity. A larger queue can move the same wait downstream.
 
+### Disk-backed volumes
+
+Each row scheduled 7,200 reviews over 150 seconds and verified every receipt against the replica. The journaled HFS+ images shared one SSD with the native APFS filesystem. Each image retained a test file across unmount and remount. The tests cover neither independent drives nor power loss.
+
+| Trial | Files moved off APFS | Confirmed by 120 s | Peak outstanding | Receipt p99 |
+| --- | --- | ---: | ---: | ---: |
+| E | None during delivery | 4,871 | 1,170 | 33.25 s |
+| E | Primary and synchronous standby on one image | 5,731 | 103 | 1.93 s |
+| E | All nodes and sender journals on one image | 851 | 6,146 | 403.74 s |
+| F | None during delivery | 2,584 | 3,579 | 121.87 s |
+| F | Primary and synchronous standby on one image | 3,032 | 3,362 | 117.67 s |
+| F | Primary and synchronous standby on separate images | 3,566 | 2,519 | 85.22 s |
+| G | None during delivery | 5,568 | 435 | 12.91 s |
+| G | Primary and synchronous standby on separate images | 5,593 | 337 | 7.76 s |
+
+In E, the slowest 72 reviews on the crowded image waited an average of 402.08 seconds **before dispatch**. A separate 4 KiB write and sync probe on that image took 1.10 seconds at p99 during seconds 32–150. On the image holding only the synchronous pair it took 31 ms. The probe used ordinary `fsync` and sampled a different file from the database.
+
+F and G requested `fsync_writethrough` on every node. In F, with the synchronous pair on separate images, the sampler recorded one wait for file growth, 1,210 for log I/O and 1,399 for replication over the first 120 seconds. At second 150, 2,416 reviews still awaited dispatch. F overlapped the slow drain from E and changed the SQLite workload.
+
+G ran fewer writers. With the synchronous pair on separate images, the slowest 72 reviews waited an average of 5.37 seconds for dispatch, down from 10.43 seconds on APFS. Neither set of senders received HTTP 503. The gateways logged 16 worker cancellations on separate images and five on APFS, all in the five-second interval when the drill restarted the senders. Compare placements within each trial.
+
 ### One slow sender
 
 With the databases in memory, one sender could start just one attempt per second for 30 seconds. It confirmed 29 reviews during that period in each run. The other 15 senders had 1,350 reviews due. With a single reader they confirmed 540 by second 30. With [separate cursors](README.md#source-isolation-and-delivery-capacity) they confirmed 1,279. Receipt p99 for those 15 senders fell from 18.29 to 1.69 seconds across the full minute. Both runs verified all 2,880 receipts.
@@ -157,7 +178,13 @@ Two more trials compared direct senders on the internal disk during a failover d
 
 The second trial also ran two replicated workloads. Replay recovered five existing receipts and created 19 for the original sender. Both missing receipts for the sender with two active calls required new commits. With one active call per certificate, receipt p99 reached 18.16 seconds. A separate outbox verified all 1,120 at 11.44 seconds p99. The outbox can retry past the direct client’s deadline.
 
-In three later tests with delayed commits on shared storage, even one call per certificate left 75, 192 and 85 reviews unconfirmed. In the last test, replay found 39 existing receipts and created 46. The outbox confirmed all 1,120 in each test. Use the outbox to retain each review until the gateway confirms it.
+In three later tests with delayed commits on shared storage, even one call per certificate left 75, 192 and 85 reviews unconfirmed. In the last test, replay found 39 existing receipts and created 46. The outbox confirmed all 1,120 in each test.
+
+In D the sender with 256 slots missed 670 confirmations. It skipped 438 submissions at the concurrency limit and exhausted six attempts on 232. Replay recovered 10 receipts and created 660. On native storage in E and F, one call per certificate still left 187 and 473 unconfirmed. The durable outbox verified all 1,120 in both runs, with p99 of 56.20 and 83.00 seconds.
+
+In a separate run with one receiver per image and the same 175 ms write delay, the sender with 256 slots missed two receipts. Replay recovered one and created one. One call per certificate verified all 1,120 at 6.37 seconds p99. The outbox verified all 1,120 at 9.81 seconds. Use [streamed submissions](../README.md#submit-from-a-retained-source) only when the source can recover missing receipts.
+
+During G, the paced sender and the outbox again verified all 1,120 each. Receipt p99 was 7.22 seconds for the paced sender and 10.19 seconds for the outbox. Both clocks included the wait at the source. Only the outbox could keep retrying after the direct sender’s deadline.
 
 ## Failover
 
@@ -182,6 +209,10 @@ In D, the [promotion check](../recovery.md#how-the-local-fence-works) refused to
 
 A fresh five-minute run kept D’s source settings and the same promotion checks. The standby held all 4,974 confirmed receipts. The fence blocked four restart attempts, and all 14,400 receipts matched after recovery. Senders saw 125 HTTP 429s and four HTTP 503s. Receipt p99 was 10.40 seconds. The three sustained PostgreSQL workloads from D were absent, so this run cannot establish recovery time under the same contention.
 
+In E the standby remained 80 bytes behind across 284 checks and promotion stopped. The cutover in F missed its scheduled start. Neither run verified recovery. In a separate [45-second drill](README.md#isolate-a-running-writer) with `split-all` and write-through sync, promotion succeeded but the final comparison timed out waiting for replay. No gap measurement was available for that timeout.
+
+On the next attempt the standby held all 288 confirmed receipts at promotion. The fence blocked four old-writer restarts. All 2,160 receipts matched the replica. Senders saw four HTTP 503s and receipt p99 reached 23.87 seconds. The lab now reports the peer, sample count and first and last gaps on a convergence timeout. The 15-second limit still applies even when the last sample shows no gap.
+
 ## Reproduction
 
 Use the [database setup](../../docs/verification.md#run-the-full-database-suite) and run the following commands in separate shells. The first starts one replicated workload. For the [worker comparison](#replicated-writes), install the original worker from `12aae3d` in its own environment. Run the current harness with `LOAD_PYTHON` pointing to the interpreter for each worker. Set `LAB_BUFFER_MB=128` and give the processes the same future `LOAD_START_AT` timestamp. Set `LOAD_COMMIT_WAIT=20ms` only for the delayed group. Use `LAB_STORAGE=writer` for the primary on the memory volume and `bootstrap` elsewhere.
@@ -200,6 +231,12 @@ LOAD_PYTHON="$PWD/.venv/bin/python" GOMAXPROCS=4 \
 For C and D, run three copies of the first command with `LAB_BUFFER_MB=128` and `LOAD_COMMIT_WAIT=0ms`. Both trials used `LAB_STORAGE=bootstrap` for the shared control. At `945365a`, the other two workloads in C used `followers` and `database`. For D, use `candidate` and `pair` with the watcher that rescans a refilled queue immediately. Compare placements within each trial because the host load also changed.
 
 Start a [cutover](README.md#isolate-a-running-writer) alongside each set with `LOAD_COMMIT_GROUPS=1`, `LOAD_WARM=1`, `LOAD_COMMIT_WAIT=5ms` and `LOAD_STORAGE_WAIT=9s`. Leave the pressure rate settings unset for the cutover. C used a shared reader and the default 16 slots per sender. D used independent readers and a four-entry window. Start the SQLite drills 32 seconds later with 175 ms of added write delay. At second 90, run the producer restarts with journal reuse and ordinary storage timing. D also overlapped the database suite from second 124.
+
+For [the disk trials](#disk-backed-volumes), use D’s schedule and a separate image for each relocated workload. In E (`e3ea9b0`), use `bootstrap`, `pair` and `all` with the PostgreSQL default sync method. Run the eight [SQLite drills](README.md#sqlite-storage) with rollback journal reuse. Put all relocated SQLite files on a third image. Three gateways missed their restart check on that image and one outbox ran out of time waiting for capacity.
+
+For F, use `bootstrap`, `pair` and [`split`](README.md#backlog-and-admission) with `LAB_WAL_SYNC=fsync_writethrough`. Leave SQLite on APFS. For both `persist` and `wal`, run the direct, single-call and durable drills with one second for admission. Repeat the single-call drill with two seconds. Three WAL drills failed to verify the test lock. Exclude them from delivery comparisons. F also overlapped the database suite.
+
+For G, keep write-through sync and run only `bootstrap` and `split`. Start two delayed SQLite receivers at second 32, each on its own image. Use `persist`, one second for admission and one active call per certificate for the direct sender. Run the durable drill on the other receiver. Both database workloads missed the scheduled start on the first attempt. The repeat allowed 108 seconds for setup. All latency measurements start at the scheduled arrival of each review.
 
 The next command exercises producer restarts. Repeat with `LOAD_JOURNAL=delete` and `LOAD_JOURNAL=persist` to compare rollback journals on fresh stores.
 

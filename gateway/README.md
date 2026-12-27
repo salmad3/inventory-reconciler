@@ -205,7 +205,16 @@ The client checks the echoed ID and receipt format and follows no redirects. The
 
 The gateway asks clients to wait at least one second on HTTP 429 and 503. Consecutive 429 replies with that header raise the admission delay to two seconds and then four, plus jitter. The longer of the admission and transport delays applies. If the fifth attempt returns 429 with that header, the client reserves 17 seconds for the last attempt when time permits. It spreads that retry over the final third of the spare time, subject to the existing minimum delay. An unsupported `Retry-After` stops automatic retries.
 
-Use `submit` when your application can retain the original ID and bytes and reconcile missing replies. Start with [one active submission per identity](load/results.md#direct-submissions). Even that limit can leave reviews unconfirmed on a busy disk. Include the wait in your scheduler when measuring delivery time. The CLI starts its own timer when it runs.
+### Submit from a retained source
+
+If your application already stores the original ID and bytes, run one stream per client identity. Each line uses the [grouped queue input format](#stream-reviews-into-a-grouped-queue). The client writes one JSON receipt to standard output before sending the next review.
+
+```sh
+private/gateway submit -identity "$PWD/private/client" \
+  -to https://127.0.0.1:8443 -stream < private/reviews.ndjson
+```
+
+Keep the source until your application saves the matching receipt. The stream can buffer input and stops at the first invalid line, delivery failure or output error. It has no local journal. The 40-second budget applies to each delivery. Include time waiting upstream when measuring [end-to-end latency](load/results.md#direct-submissions).
 
 After recovery, replay only unconfirmed entries at a controlled rate. A 200 recovers an existing receipt and a 201 records a new delivery. Investigate a 409 before sending more evidence under that ID. Use `outbox` below to retain pending reviews across restarts.
 
@@ -271,6 +280,8 @@ Track the age of the oldest unacknowledged input at each source. A short queue c
 In a file queue, a successful delivery syncs the receipt and its directory before unlinking the pending record. If both files survive a crash, the matching receipt wins. The queue fails closed on damaged entries. Reserve disk space for the backlog, retained receipts and temporary writes. On a storage error, stop intake, preserve the source copy and repair the queue before retrying. Never infer success from a missing file. A stopped producer can leave a private `.stage-` file that was never accepted into the queue.
 
 ### Commit a group
+
+A running process checks that the grouped journal is still the file it opened. If you restore a backup, stop both producer and consumer, reconcile receipts against the original source and reopen the queue. File identity cannot detect a rollback within the same file.
 
 Create a new queue with `-grouped` to store multiple entries in one local transaction. The existing `enqueue` command still accepts one entry. Separate invocations commit separately. To share a commit, supply a single private manifest to `enqueue-group`. A file queue cannot accept groups. Drain existing queues before retiring them and retain their receipts.
 

@@ -7,7 +7,7 @@ make gateway-load PROFILE=smoke PYTHON=python3.12
 make gateway-load PROFILE=faults PYTHON=python3.12
 ```
 
-The smoke check sends 45 reviews from 16 identities. The fault drill schedules 32 reviews per second for 35 seconds. It restarts the gateway, requests a five-second writer lock and discards selected successful replies. The log gives the acquisition time and the time from acquisition through release separately.
+The smoke check sends 45 reviews from 16 identities. The fault drill schedules 32 reviews per second for 35 seconds. It restarts the gateway, requests a five-second writer lock and discards selected successful replies. The log gives the acquisition time and the time from acquisition through release separately. If the lock helper fails, the drill still audits receipts. Exclude reports with `writer_lock_failed` from timing comparisons. The test exits with a failure.
 
 By default the direct sender keeps at most 256 submissions in flight. `client_shed` counts arrivals it skipped at that limit. `unattempted` counts other calls that ended before a transport attempt. A response code of zero means the client obtained no HTTP status. `attempted_unconfirmed` counts submissions that went to the transport without a verified receipt. Check `attempts_exhausted` to see how many used all six attempts.
 
@@ -152,6 +152,20 @@ For a [storage comparison](results.md#database-and-sender-storage), point `LAB_S
 | `database` | All three database nodes |
 | `senders` | Sender journals |
 | `all` | All three database nodes and sender journals |
+
+To separate the two nodes on the synchronous commit path, give each one a private directory on its own filesystem. The cascading standby stays on the default filesystem. Set `LAB_STORAGE=split` to keep sender journals there too. Use `split-all` to put them on a fourth filesystem. Keep the [replication settings](#isolate-a-running-writer) and set the three paths before running this example.
+
+```sh
+LAB_STORAGE=split-all LAB_STORAGE_ROOT="$primary" \
+  LAB_STANDBY_ROOT="$standby" LAB_SENDER_ROOT="$journals" \
+  LOAD_SPLIT_SOURCES=1 LOAD_SOURCE_WINDOW=4 LOAD_WARM=1 \
+  LOAD_COMMIT_GROUPS=1 LOAD_COMMIT_WAIT=5ms LOAD_STORAGE_WAIT=9s \
+  make gateway-load PROFILE=outage-cutover PYTHON=python3.12
+```
+
+Use absolute paths. The lab rejects repeated filesystem IDs. Separate filesystems can still share a physical disk, cache and failure domain.
+
+With `LOAD_TIMINGS=1`, check `wal_sync_method` alongside the [storage results](results.md#disk-backed-volumes). The lab checks that all three nodes use the same method. To request write-through sync on a supporting system, set `LAB_WAL_SYNC=fsync_writethrough`. The run fails if PostgreSQL cannot apply it.
 
 ### Source isolation and delivery capacity
 
