@@ -1,0 +1,121 @@
+# Delivery drills
+
+See the [measured results](results.md) for the shared disk and restart tests. Run these tests from the repository root. Each run starts its own loopback listener and generates synthetic counts. The harness compares the delivered bytes with the stored digests, checks receipts and verifies event conflicts against the input. A successful retry can follow one or more failed attempts.
+
+```sh
+make gateway-load PROFILE=smoke PYTHON=python3.12
+make gateway-load PROFILE=faults PYTHON=python3.12
+```
+
+The smoke check sends 45 reviews from 16 identities. The fault drill sends 32 reviews per second for 35 seconds. It interrupts the gateway, holds a writer lock and discards selected successful replies. Inspect the per-stage response codes and the final receipt count. A response code of zero means the client obtained no HTTP status.
+
+The `faults` drill exercises direct submission without an outbox. Any missing receipt fails the run. The [local results](results.md) separate first-pass failures from later recovery.
+
+## Producer restarts
+
+Run the [producer drill](../producer_load_test.go) with the receiver settings you intend to use. Each invocation creates its own empty store.
+
+```sh
+LOAD_JOURNAL=delete LOAD_TIMINGS=1 make gateway-load PROFILE=producers PYTHON=python3.12
+LOAD_JOURNAL=wal LOAD_ADMISSION=100ms LOAD_TIMINGS=1 make gateway-load PROFILE=producers PYTHON=python3.12
+```
+
+Sixteen producers each submit 64 reviews through a four-entry window. The test kills eight producers after their first four entries reach disk. Their replacements repeat the original input without using any earlier acknowledgments. Consumers start once every producer has filled its window. Each queue has 16 slots.
+
+Each batch can wait 45 seconds for space. The test allows 90 seconds from queue creation through receipt checks, including restarts. An unexpected producer exit, a missing acknowledgment or a late drain fails the run. The offline check then compares every receipt with the receiver’s records. With `LOAD_TIMINGS=1`, the report groups refusals by cause and five-second interval.
+
+## Receiver commits
+
+Run the [producer restart drill](#producer-restarts) with the same journal and admission wait in each run. Set `LOAD_COMMIT_GROUPS=0` for individual transactions and `1` for [shared commits](../README.md#commit-waiting-reviews-together).
+
+```sh
+for groups in 0 1; do
+  LOAD_COMMIT_GROUPS="$groups" LOAD_WARM=1 LOAD_TIMINGS=1 \
+    LOAD_JOURNAL=wal LOAD_ADMISSION=100ms \
+    make gateway-load PROFILE=producers PYTHON=python3.12
+done
+```
+
+Compare the [shared disk results](results.md#shared-storage) with a repeat on your own filesystem.
+
+With `LOAD_TIMINGS=1`, the producer log reports handler responses even when the deadline expires. The grouped receiver logs the number of new, verified receipts per commit. A retry that finds an existing receipt adds nothing to this count. The replicated drill reports the same distribution per gateway in `created_per_commit`. A crash can interrupt logging. Use the final receipt audit to check completeness.
+
+## Isolate a running writer
+
+First follow the [database setup](../../docs/verification.md#run-the-full-database-suite). The interpreter passed to the harness must have this checkout installed with its PostgreSQL extra. Use a disposable machine with adequate free disk space.
+
+```sh
+export LOAD_PYTHON="$PWD/.venv/bin/python"
+export GOMAXPROCS=4 OUTBOX_GROUP=8 OUTBOX_WAIT=500ms OUTBOX_RATE=48
+export LOAD_WARM=4 LOAD_ADMISSION=100ms LOAD_TIMINGS=1
+export LOAD_JOURNAL=replicated
+make gateway-load PROFILE=outage PYTHON=python3.12
+make gateway-load PROFILE=outage-cutover PYTHON=python3.12
+```
+
+Both drills schedule 48 reviews per second for 45 seconds through two gateways. At 10 seconds the test isolates the running primary. At 16 seconds it requests a fence and checks every receipt the senders have confirmed against the designated standby. The `outage` drill waits until second 22 to request promotion. The `outage-cutover` drill requests it as soon as those checks pass. Both restart the gateways in sequence. In a deployment, the [operator](../recovery.md#replace-a-failed-primary) must verify the fence and the candidate before allowing writes.
+
+Read `confirmed_before_promotion` alongside `rows_before_promotion`. An interrupted reply can leave the standby with more rows than the senders have confirmed. A missing confirmed receipt fails the drill before replay can conceal the loss. At the end, the test compares the replicated tables and checks every sender queue.
+
+## Read the timing report
+
+The receipt clock starts at scheduled arrival and stops when the sender validates the reply. It includes queuing, interrupted attempts and retry delays. The `OUTBOX` line counts attempts separately from the final outcomes of reviews.
+
+| Field | Interpretation |
+| --- | --- |
+| `receipt_p99_ms` | Time to a verified reply at the 99th percentile across all scheduled reviews. |
+| `primary_setup_ms` | Time to prepare a fresh primary data directory before server startup, including any [staging](../../docs/verification.md#primary-setup-under-disk-contention). |
+| `link_timeouts` | Connection timeouts during replication link and replay polling. |
+| `outage.floor_p99_ms` | Lower bound for that percentile. Count only the wait until promotion starts for reviews due during isolation. Assign zero to every other review. |
+| `outage.slowest` | Mean time in each phase for the same slowest 1% of reviews, including any that started before isolation. |
+| `outage.p99_ms` | Time from the start of promotion to a verified reply for reviews due during isolation, at the 99th percentile for that subset. |
+| `sender_timings.post.outcomes` | Completed sender attempts, including 503s, 429s and attempts with no HTTP status. An interrupted process can lose its last timing sample. |
+| `diagnostics` and `probe_checks` | Gateway failure causes and internal transaction retries by gateway, followed by separate totals for read-only checks. |
+
+Use `outage.slowest` to locate a delay. Subtracting two percentiles can mix different reviews. Check [which receipts survived promotion](results.md#failover) before comparing latency.
+
+To measure queue growth without injecting faults, run `make gateway-load PROFILE=paired PYTHON=python3.12` for a two-minute schedule. For a longer exercise, run `make gateway-load PROFILE=cutover PYTHON=python3.12` with the same environment. Over five minutes the test also interrupts WAL traffic and replication feedback separately, kills senders and gateways, pauses replay and rotates a certificate.
+
+## Backlog and admission
+
+Keep the replicated settings above. The `pressure` drill schedules 48 reviews per second and limits each of 16 senders to one attempt per second for 30 seconds. It then restarts the consumers at 40 attempts per second each and continues scheduling arrivals for 30 seconds. The longer drill extends the initial slowdown to two minutes. Both wait for every receipt and check the replica.
+
+```sh
+OUTBOX_LIMIT=256 make gateway-load PROFILE=pressure PYTHON=python3.12
+OUTBOX_LIMIT=16 make gateway-load PROFILE=pressure PYTHON=python3.12
+LOAD_ADAPTIVE=1 make gateway-load PROFILE=pressure PYTHON=python3.12
+make gateway-load PROFILE=pressure-long PYTHON=python3.12
+```
+
+The harness retains uncommitted rows and retries for up to two minutes per batch. The command-line producer allows at most one minute. The arrival clock keeps running even when a blocked producer delays dispatch to other senders. Compare `receipt_p99_ms` with `scheduled_to_durable_p99_ms` and `backlog.after_enqueue_p99_ms`. Each percentile ranks its own samples.
+
+The harness samples the backlog once per second during scheduled arrivals. It reports separate peaks for reviews still upstream, accepted reviews awaiting replies and all outstanding reviews. The peaks can occur at different times. Each enqueue checks the limit, including held reviews. In `backlog`, `deferred_reviews` counts the rows still waiting at the first capacity refusal in each batch. `full_attempts` counts every refusal.
+
+For a storage comparison, point `LAB_STORAGE_ROOT` at an absolute, owner-only directory on a second filesystem. Set `LAB_STORAGE` to `bootstrap` for primary setup only, `writer` for the primary, `followers` for both standbys, `database` for all PostgreSQL data or `senders` for the journals. Leave it unset for shared storage. Each run uses fresh directories.
+
+### Source isolation and delivery capacity
+
+Keep the replicated settings above. These runs use the same original arrival clock and the same restart schedule. A window of four limits each producer to four unconfirmed reviews. The test calls the grouped journal directly and runs the compiled drainers against both gateways.
+
+```sh
+(
+  export LOAD_SOURCE_WINDOW=4
+  LOAD_SLOW_PEERS=1 make gateway-load PROFILE=pressure PYTHON=python3.12
+  export LOAD_SPLIT_SOURCES=1
+  LOAD_SLOW_PEERS=1 make gateway-load PROFILE=pressure PYTHON=python3.12
+  make gateway-load PROFILE=pressure-long PYTHON=python3.12
+  LOAD_SLOW_RATE=4 LOAD_START_RATE=1 make gateway-load PROFILE=pressure-long PYTHON=python3.12
+  LOAD_SLOW_RATE=4 make gateway-load PROFILE=pressure-long PYTHON=python3.12
+  LOAD_SLOW_RATE=8 LOAD_START_RATE=2 make gateway-load PROFILE=pressure-long PYTHON=python3.12
+)
+```
+
+In the short runs a single sender can attempt one review per second. A shared reader must hand off each record before dispatching the next. Independent readers use separate cursors into the same synthetic input, so a full queue blocks only its own cursor. Compare `sources.other_p99_ms` with `sources.paced_p99_ms` for the constrained sender.
+
+Retain a separate position for each source. A single blocking loop writing to multiple pipes can still stall every sender.
+
+### Sustained overload
+
+At one attempt per second, 16 senders can start at most 1,920 attempts before the restart at 120 seconds. By 41.50 seconds, 1,993 reviews have come due, including the first at time zero. Even if every attempt succeeds instantly, at least 73 reviews must wait 78.50 seconds or more. Only 72 of 7,200 observations can fall above p99. The [load report](../source_load_test.go) gives this lower bound in `sources.floor_p99_ms`.
+
+A short queue can hide a much older backlog at the source. Compare the [per-stage measurements](results.md#shared-storage) with the age of the oldest unacknowledged source record. Use the same arrival schedule when comparing settings.
