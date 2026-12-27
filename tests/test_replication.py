@@ -445,6 +445,23 @@ class Streaming(TestCase):
             ctl.assert_not_called()
         self.assertEqual(list(scratch.iterdir()), [])
 
+    def test_initial_replication_path_placement(self):
+        for mode, expected in (("candidate", {"bravo"}), ("pair", {"alpha", "bravo"})):
+            with self.subTest(mode=mode), TemporaryDirectory() as parent:
+                lab = Lab(Path(parent))
+                with patch.dict(os.environ, LAB_STORAGE=mode, LAB_STORAGE_ROOT=parent):
+                    with self.assertRaisesRegex(ValueError, "separate filesystem"):
+                        lab.redirect(None)
+                    # Simulate an alternate filesystem without a privileged mount.
+                    root = Mock()
+                    root.stat.return_value.st_dev = -1
+                    lab.root = root
+                    with ExitStack() as stack:
+                        lab.redirect(stack)
+                        self.assertEqual(set(lab.storage), expected)
+                        self.assertTrue(all(d.is_dir() for d in lab.storage.values()))
+                    self.assertEqual(list(Path(parent).iterdir()), [])
+
     def test_staging_rejects_a_shared_filesystem(self):
         with TemporaryDirectory() as parent, ExitStack() as stack:
             lab = Lab(Path(parent))

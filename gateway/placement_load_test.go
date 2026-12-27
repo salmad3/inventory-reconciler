@@ -16,6 +16,10 @@ func TestLoadStoragePlacement(t *testing.T) {
 		{"writer", "faults", "persist", true, false, true},
 		{"senders", "durable-faults", "wal", false, true, true},
 		{"all", "producers", "delete", true, true, true},
+		{"candidate", "pressure", "replicated", false, false, true},
+		{"pair", "cutover", "replicated", false, false, true},
+		{"candidate", "pressure", "wal", false, false, false},
+		{"pair", "outbox", "", false, false, false},
 		{"writer", "pressure", "replicated", false, false, true},
 		{"all", "pressure", "replicated", false, true, true},
 		{"followers", "producers", "wal", false, false, false},
@@ -52,7 +56,7 @@ func placement(mode, profile, journal string) (writer, senders bool, err error) 
 	}
 	if journal == "replicated" {
 		switch mode {
-		case "bootstrap", "writer", "followers", "database":
+		case "bootstrap", "writer", "candidate", "pair", "followers", "database":
 			return false, false, nil
 		case "senders", "all":
 			return false, true, nil

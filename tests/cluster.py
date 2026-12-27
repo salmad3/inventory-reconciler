@@ -264,6 +264,8 @@ class Lab:
         nodes = {
             "bootstrap": ("bootstrap",),
             "writer": ("alpha",),
+            "candidate": ("bravo",),
+            "pair": ("alpha", "bravo"),
             "followers": ("bravo", "charlie"),
             "database": NODES,
             "all": NODES,
@@ -478,7 +480,11 @@ class Lab:
         self.run(*verify, first)
         # Only copy an unopened, verified image. Use copy-on-write where
         # available on macOS. Hard links would share mutable database pages.
-        self.run("/bin/cp", "-cR" if sys.platform == "darwin" else "-R", first, second)
+        clone = (
+            sys.platform == "darwin"
+            and first.stat().st_dev == second.parent.stat().st_dev
+        )
+        self.run("/bin/cp", "-cR" if clone else "-R", first, second)
         self.run(self.bin / "initdb", "--sync-only", "-D", second)
         self.run(*verify, second)
 
