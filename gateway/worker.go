@@ -15,6 +15,7 @@ import (
 const workerLifetime = 256
 
 type worker struct {
+	volumes                *storageGuard
 	python, state          string
 	groups, persistJournal bool
 }
@@ -33,6 +34,9 @@ func (w worker) command(ctx context.Context, action string) *exec.Cmd {
 }
 
 func (w worker) ready(ctx context.Context) bool {
+	if !w.volumes.current() {
+		return false
+	}
 	check, stop := context.WithTimeout(ctx, 9*time.Second)
 	defer stop()
 	raw, err := w.command(check, "check").Output()
@@ -311,6 +315,9 @@ func (pool *workerPool) execute(ctx context.Context, w worker, batch []*delivery
 	}
 	if ctx.Err() != nil {
 		return failed(interrupted(ctx))
+	}
+	if !w.volumes.current() {
+		return failed(decision{Status: 503, Cause: "local_state"})
 	}
 	p := pool.take(w, len(batch))
 	if p == nil {

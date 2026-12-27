@@ -4,7 +4,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 )
 
@@ -77,14 +76,15 @@ func checkVolume(root, alt string) error {
 	if !filepath.IsAbs(alt) || !private(alt, true) {
 		return errors.New("LAB_STORAGE_ROOT must be an absolute private directory")
 	}
-	var a, b syscall.Stat_t
-	if err := syscall.Stat(root, &a); err != nil {
+	a, err := os.Stat(root)
+	if err != nil {
 		return err
 	}
-	if err := syscall.Stat(alt, &b); err != nil {
+	b, err := os.Stat(alt)
+	if err != nil {
 		return err
 	}
-	if a.Dev == b.Dev {
+	if !distinctDevices(a, b) {
 		return errors.New("expected a second filesystem")
 	}
 	return nil
