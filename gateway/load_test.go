@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -86,6 +87,7 @@ type service struct {
 	site         *site
 	cmd          *exec.Cmd
 	lock         *exec.Cmd
+	lockOutput   bytes.Buffer
 	newPin       string
 	lab          *failoverLab
 	responses    handlerLog
@@ -163,6 +165,29 @@ func (d *service) stop(t *testing.T, kill bool) {
 	check(t, cmd.Wait())
 }
 
+func writerTiming(raw string) (int64, int64, error) {
+	var wait, held int64
+	if _, err := fmt.Sscan(raw, &wait, &held); err != nil || len(strings.Fields(raw)) != 2 || wait < 0 || held < 5_000_000 {
+		return 0, 0, fmt.Errorf("missing or incomplete writer lock")
+	}
+	return wait, held, nil
+}
+
+func (d *service) joinLock(t *testing.T) {
+	t.Helper()
+	if d.lock == nil {
+		return
+	}
+	err := d.lock.Wait()
+	d.lock = nil
+	if err != nil {
+		t.Fatalf("writer lock injection failed: %v", err)
+	}
+	wait, held, err := writerTiming(d.lockOutput.String())
+	check(t, err)
+	t.Logf("writer lock acquisition %d us, held through release %d us", wait, held)
+}
+
 // Interrupt the process without stopping arrivals. The short readiness
 // check on restart is charged to dispatch lag, not removed from latency.
 func (d *service) fault(t *testing.T, p stage, tick int) {
@@ -184,12 +209,18 @@ func (d *service) fault(t *testing.T, p stage, tick int) {
 	case "writer_lock":
 		if tick == 3*p.rate {
 			cmd := exec.CommandContext(t.Context(), d.site.g.backend.python, "-I", "-B", "load/workload.py", "lock", d.site.state, "0", "0")
+			cmd.Stdout = &d.lockOutput
 			check(t, cmd.Start())
 			d.lock = cmd
+			t.Cleanup(func() {
+				if cmd.ProcessState == nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+				}
+			})
 		}
-		if tick == 11*p.rate {
-			check(t, d.lock.Wait())
-			d.lock = nil
+		if tick == 11*p.rate && os.Getenv("GATEWAY_LOAD") == "contention" {
+			d.joinLock(t)
 		}
 	case "rotate":
 		if tick == 3*p.rate {
@@ -508,6 +539,9 @@ func TestGatewayLoad(t *testing.T) {
 		<-done
 	}
 	elapsed := time.Since(start)
+	// Joining a delayed lock helper during the arrival loop would pause
+	// the source, then release a burst of overdue submissions.
+	d.joinLock(t)
 	d.stop(t, false)
 	replies := make([]string, count)
 	for i, r := range samples {
@@ -589,6 +623,18 @@ func TestLoadSeparatesShedAndUnconfirmed(t *testing.T) {
 	} {
 		if got[field] != want {
 			t.Errorf("%s = %v, want %d", field, got[field], want)
+		}
+	}
+}
+
+func TestLoadWriterLockEvidence(t *testing.T) {
+	for raw, ok := range map[string]bool{
+		"0 5000000\n": true, "1122300 5000034\n": true,
+		"": false, "0 4999999": false, "1 -5": false, "-1 5000000": false, "5 5000000 extra": false,
+	} {
+		_, _, err := writerTiming(raw)
+		if (err == nil) != ok {
+			t.Errorf("lock timing %q: %v", raw, err)
 		}
 	}
 }

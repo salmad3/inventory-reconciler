@@ -78,14 +78,20 @@ def postgres(root):
 
 
 def block_writer(root):
+    start = time.monotonic_ns()
     if (root / "postgres.json").exists():
         with closing(postgres(root)) as session, session.transaction(True) as db:
             db.execute("LOCK TABLE deliveries IN EXCLUSIVE MODE")
+            locked = time.monotonic_ns()
             time.sleep(5)
     else:
-        with closing(sqlite3.connect(root / "index.db")) as db:
+        # Give a busy writer time to finish. A failed injection still fails
+        # the drill, even when the receiver delivered every review.
+        with closing(sqlite3.connect(root / "index.db", timeout=12)) as db:
             db.execute("BEGIN IMMEDIATE")
+            locked = time.monotonic_ns()
             time.sleep(5)
+    print((locked - start) // 1000, (time.monotonic_ns() - locked) // 1000)
 
 
 def ensure(ok):
