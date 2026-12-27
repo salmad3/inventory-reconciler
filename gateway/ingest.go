@@ -1,0 +1,262 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+const defaultGroupWait = 500 * time.Millisecond
+
+// Bound dwell time from the first item. Later arrivals never restart the clock.
+func collect[T any](ctx context.Context, src <-chan T, limit int, wait time.Duration, arrival func(T) time.Time) ([]T, error) {
+	var first T
+	var ok bool
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case first, ok = <-src:
+		if !ok {
+			return nil, nil
+		}
+	}
+	batch := []T{first}
+	if limit == 1 {
+		return batch, nil
+	}
+	timer := time.NewTimer(time.Until(arrival(first).Add(wait)))
+	defer timer.Stop()
+	for len(batch) < limit {
+		// A slow disk can leave several already overdue items waiting. Drain
+		// ready work first to avoid a series of one-item commits under pressure.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		select {
+		case job, open := <-src:
+			if !open {
+				return batch, nil
+			}
+			batch = append(batch, job)
+			continue
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case job, open := <-src:
+			if !open {
+				return batch, nil
+			}
+			batch = append(batch, job)
+		case <-timer.C:
+			return batch, nil
+		}
+	}
+	return batch, nil
+}
+
+type inputRow struct {
+	row evidence
+	at  time.Time
+}
+
+// A stream may choose a smaller high-water mark without changing the
+// durable route or granting other producers any additional capacity.
+func (b outbox) producerWindow(n int) (*outbox, error) {
+	if !b.grouped || n < 1 || n > b.limit {
+		return nil, errBox
+	}
+	b.limit = n
+	b.windowed = true
+	return &b, nil
+}
+
+func readStream(ctx context.Context, src io.Reader, items chan<- inputRow, outstanding chan struct{}) error {
+	defer close(items)
+	input := bufio.NewReaderSize(src, 2*maxBody)
+	bad := errors.New("invalid or incomplete outbox input line")
+	for {
+		// Count decoded rows through the complete acknowledgment. The
+		// buffered reader and the pipe may still hold undecoded bytes.
+		select {
+		case outstanding <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		raw, err := input.ReadSlice('\n')
+		if err == io.EOF && len(raw) == 0 {
+			return nil
+		}
+		if err != nil {
+			return bad
+		}
+		line := make([]byte, 0, len(raw)+2)
+		line = append(line, '[')
+		line = append(line, raw...)
+		rows, err := parseGroup(append(line, ']'))
+		if err != nil || len(rows) != 1 || len(rows[0].Body) > maxBody {
+			return bad
+		}
+		select {
+		case items <- inputRow{rows[0], time.Now()}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// A windowed producer may commit several prefixes of one collected
+// batch. Share one retry budget and backoff across all those commits.
+type capacityWaiter struct {
+	end     time.Time
+	step    time.Duration
+	journal string
+}
+
+const capacityStep = 25 * time.Millisecond
+
+func newCapacityWait(budget time.Duration) *capacityWaiter {
+	return &capacityWaiter{end: time.Now().Add(budget), step: capacityStep}
+}
+
+func (b *outbox) capacityWait(budget time.Duration) *capacityWaiter {
+	w := newCapacityWait(budget)
+	if b.grouped && b.windowed {
+		w.journal = filepath.Join(b.root, groupFile)
+	}
+	return w
+}
+
+// A change to the grouped journal can wake a stalled producer early.
+// It conveys no credit. Only storeRows can admit work, and an unchanged
+// timestamp or failed stat never postpones the regular retry.
+func (w *capacityWaiter) pause(ctx context.Context, resume time.Time) error {
+	if w.journal == "" || !resume.Before(w.end) || time.Until(resume) < 100*time.Millisecond {
+		return waitUntil(ctx, resume)
+	}
+	before, err := os.Lstat(w.journal)
+	if err != nil || !before.Mode().IsRegular() {
+		return waitUntil(ctx, resume)
+	}
+	for {
+		next := time.Now().Add(capacityStep + rand.N(capacityStep))
+		if !next.Before(resume) {
+			return waitUntil(ctx, resume)
+		}
+		if err := waitUntil(ctx, next); err != nil {
+			return err
+		}
+		info, err := os.Lstat(w.journal)
+		if err != nil {
+			return waitUntil(ctx, resume)
+		}
+		if !info.ModTime().Equal(before.ModTime()) {
+			return nil
+		}
+	}
+}
+
+// An explicit capacity refusal guarantees no new entry was written.
+// Never infer that from a disk error. Sleep outside the transaction and
+// report a completed commit even if the deadline passed during its sync.
+func (w *capacityWaiter) run(ctx context.Context, write func() error) (int, error) {
+	for n := 0; ; n++ {
+		if err := ctx.Err(); err != nil {
+			return n, err
+		}
+		if n > 0 && !time.Now().Before(w.end) {
+			return n, errFull
+		}
+		if err := write(); err != errFull {
+			return n, err
+		}
+		if !time.Now().Before(w.end) {
+			return n + 1, errFull
+		}
+		step := w.step
+		w.step = min(2*step, 200*time.Millisecond)
+		// Give a short budget one retry. After that, keep the ordinary
+		// backoff even when the deadline falls between two attempts.
+		now := time.Now()
+		resume := now.Add(step + rand.N(step))
+		if !resume.Before(w.end) {
+			resume = w.end
+			if left := w.end.Sub(now); step == capacityStep && left >= 2*time.Millisecond {
+				resume = w.end.Add(-left / 4)
+			}
+		}
+		if err := w.pause(ctx, resume); err != nil {
+			return n + 1, err
+		}
+	}
+}
+
+// Only a complete response line transfers responsibility for its entries.
+// On a broken pipe, replay every unconfirmed ID using its original bytes.
+func (b *outbox) ingest(ctx context.Context, src io.ReadCloser, out io.Writer, wait, capacityWait time.Duration) error {
+	if !b.grouped || wait < time.Millisecond || wait > time.Second || capacityWait < 0 || capacityWait > time.Minute {
+		return errBox
+	}
+	ctx, stop := context.WithCancel(ctx)
+	defer src.Close()
+	defer stop()
+	size := min(groupSize, b.limit)
+	items := make(chan inputRow, size)
+	outstanding := make(chan struct{}, size)
+	done := make(chan error, 1)
+	go func() { done <- readStream(ctx, src, items, outstanding) }()
+	enc := json.NewEncoder(out)
+	for {
+		itemsToWrite, err := collect(ctx, items, size, wait, func(r inputRow) time.Time { return r.at })
+		if err != nil {
+			return err
+		}
+		if len(itemsToWrite) == 0 {
+			return <-done
+		}
+		var retry *capacityWaiter
+		for len(itemsToWrite) > 0 {
+			var rows []evidence
+			seen := make(map[string]bool)
+			n := 0
+			for _, item := range itemsToWrite {
+				// Stream boundaries must not turn an ID retry into an invalid manifest.
+				if n+len(item.row.Body) > groupBytes || seen[item.row.ID] {
+					break
+				}
+				seen[item.row.ID] = true
+				rows = append(rows, item.row)
+				n += len(item.row.Body)
+			}
+			if retry == nil || !b.windowed {
+				retry = b.capacityWait(capacityWait)
+			}
+			var saved []entry
+			_, err := retry.run(ctx, func() error {
+				var err error
+				saved, err = b.storeRows(rows, b.windowed)
+				return err
+			})
+			if err != nil {
+				return err
+			}
+			for i := range saved {
+				saved[i].Body = nil
+			}
+			if err := enc.Encode(saved); err != nil {
+				return err
+			}
+			for range saved {
+				<-outstanding
+			}
+			itemsToWrite = itemsToWrite[len(saved):]
+		}
+	}
+}
