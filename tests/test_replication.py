@@ -274,6 +274,39 @@ class Streaming(TestCase):
         self.assertTrue(all(row[2] == ("0/1B",) for row in calls[1:]))
         self.assertEqual(lab.checks["link_timeouts"], 1)
 
+    def test_promotion_reports_replay_gaps_without_relaxing_the_deadline(self):
+        lab = Lab(Path(self.enterContext(TemporaryDirectory())))
+        lab.active = {"bravo", "charlie"}
+        lab.fenced = Mock()
+        for gap, state in (
+            (512, "not paused"),
+            (-8, "not paused"),
+            (None, "not paused"),
+            (0, "paused"),
+            (0, "pause requested"),
+            (0, None),
+        ):
+            with (
+                self.subTest(gap=gap, state=state),
+                patch.object(lab, "sql", return_value=[gap, state]) as sql,
+                patch.object(lab, "ctl") as ctl,
+                patch("tests.cluster.time.sleep"),
+                patch("tests.cluster.time.monotonic", side_effect=[0, 1, 2, 16]),
+                self.assertRaisesRegex(
+                    TimeoutError, f"last_gap_bytes={gap} state={state}"
+                ),
+            ):
+                lab.promote()
+            ctl.assert_not_called()
+            self.assertEqual(sql.call_count, 2)
+        with (
+            patch.object(
+                lab, "sql", side_effect=[[512, "not paused"], [0, "not paused"]]
+            ),
+            patch("tests.cluster.time.sleep"),
+        ):
+            lab.wait_candidate()
+
     def test_late_link_confirmation_misses_the_deadline(self):
         with (
             patch("tests.cluster.time.monotonic", side_effect=[0, 16]),

@@ -759,6 +759,34 @@ log_parameter_max_length_on_error = 0
         if self.partitions:
             self.checks["external_fence"] += 1
 
+    def wait_candidate(self):
+        # A disconnected stream can leave a gap. Report the last observation
+        # without spending another connection timeout after the deadline.
+        first = gap = state = None
+        samples = 0
+
+        def replayed():
+            nonlocal first, gap, state, samples
+            gap, state = self.sql(
+                "bravo",
+                """SELECT json_build_array(
+                    (pg_last_wal_receive_lsn() - pg_last_wal_replay_lsn())::bigint,
+                    CASE WHEN pg_is_in_recovery() THEN pg_get_wal_replay_pause_state() END
+                )""",
+            )
+            if samples == 0:
+                first = gap
+            samples += 1
+            return gap == 0 and state == "not paused"
+
+        try:
+            self.wait_replication(replayed)
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"candidate replay unverified samples={samples} first_gap_bytes={first} "
+                f"last_gap_bytes={gap} state={state}"
+            ) from exc
+
     def promote(self):
         if (
             self.active != {"bravo", "charlie"}
@@ -766,11 +794,7 @@ log_parameter_max_length_on_error = 0
             or self.fenced is None
         ):
             raise RuntimeError("fence the writer first")
-        wait_for(
-            lambda: self.sql(
-                "bravo", "SELECT pg_last_wal_receive_lsn()=pg_last_wal_replay_lsn()"
-            )
-        )
+        self.wait_candidate()
         if self.partitions:
             self.link.verify_isolation()
         self.fenced.verify()
