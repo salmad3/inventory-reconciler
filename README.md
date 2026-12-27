@@ -1,14 +1,14 @@
 # Inventory reconciler
 
-Check each inventory movement against an independent register and reconcile the closing count. The Python CLI works offline. An optional Go gateway accepts reviews from other systems and returns a receipt for each stored submission.
+Check incoming and outgoing stock against an independent register and a physical count. The Python command-line tool flags missing, changed or voided movements even when the closing totals agree.
 
-**Experimental.** The [failure drills](gateway/load/README.md) run on one machine. Under heavy disk load, producers can time out while waiting for queue space.
+**Experimental.** In [single-host tests](gateway/load/results.md#producer-restarts), producers sometimes timed out waiting for queue space under heavy disk load.
 
-## Local check
+## Warehouse example
 
-Use Python 3.12 or later on macOS or Linux. Run the examples from the repository root. They use the standard library and leave both files unchanged.
+The North warehouse starts with 48 boxes of filters. The [register](fixtures/register.json) and [scans](fixtures/matched.json) show 12 received and 7 shipped. Staff count 53 boxes at closing.
 
-The [register](fixtures/register.json) starts with 48 boxes. It lists a delivery of 12 and a shipment of 7. The [first batch](fixtures/matched.json) records both movements and a closing count of 53.
+Run these examples from the repository root with Python 3.12 or later on macOS or Linux. They run offline using the standard library.
 
 ```sh
 python3 -m inventory_core check \
@@ -25,7 +25,7 @@ Computed  53
 Counted   53
 ```
 
-The [second batch](fixtures/offsetting.json) records 10 boxes in and 5 out. The errors cancel in the total. The line IDs show which movements to investigate.
+The [second set of scans](fixtures/offsetting.json) shows 10 boxes in and 5 out. Both errors disappear in the total.
 
 ```sh
 python3 -m inventory_core check \
@@ -44,19 +44,27 @@ in-71   expected 12, observed 10
 out-83  expected -7, observed -5
 ```
 
-For scripts, omit `--format text` to get JSON. The exit status is `0` for a consistent batch, `1` for a discrepancy and `2` if the check could not run.
+Omit `--format text` for JSON. Exit status `0` means agreement, `1` means discrepancies and `2` means the check could not run.
 
-## Your own records
+## Your records
 
-Start with one item at one site, in one unit, over the same time window in both files. Supply the expected movements independently of the observations. A movement missing from both sources can go undetected.
+Prepare [two JSON files](docs/evidence.md#input-contract) for one item, site, unit and time window.
 
-- [Prepare the files](docs/evidence.md#input-contract) using stable line and event IDs. The expected balance uses the register. The computed balance uses posted movements. The counted balance comes from the closing observation.
-- [Check across batches](docs/evidence.md#check-across-reviews) with `audit` when you need a local SQLite history. Run `conflicts` to find earlier reviews affected by a reused or voided event.
+- The **register** supplies the opening balance and expected movements. Their sum gives `Expected`.
+- The **batch** supplies observed movements and a physical count (`Counted`). The tool adds posted movements to the opening balance to get `Computed`.
 
-## Delivery between systems
+Use stable IDs such as `out-83` for the shipment line and `scan-19` for its scan. A movement missing from both sources can go undetected.
 
-Use the [gateway](gateway/README.md) when the receiver owns the register. It authenticates the sender over mutual TLS and stores the assessment and receipt in one SQLite or PostgreSQL transaction. A receipt confirms storage. The receiver can [inspect the assessment](gateway/README.md#submit-once-and-inspect) separately.
+## Commands and storage
 
-If a reply is lost, retry with the original delivery ID and bytes. A [durable outbox](gateway/README.md#queue-a-review-for-durable-delivery) keeps unconfirmed submissions across sender restarts.
+| Task | Command |
+| --- | --- |
+| Check one batch without saving it | `check` |
+| Track scans across batches | [`audit`](docs/evidence.md#check-across-reviews) with the same SQLite index and key each time |
+| Find reused or voided scans | [`conflicts`](docs/evidence.md#check-across-reviews) on that index |
+| Send a batch to the register owner | [`gateway submit`](gateway/README.md#submit-once-and-inspect) over mutual TLS |
+| Resume delivery after a restart | [`gateway outbox enqueue`](gateway/README.md#queue-a-review-for-durable-delivery) to save locally, then `gateway outbox drain` to send |
+
+The optional [Go gateway](gateway/README.md) runs the Python check and stores the assessment in SQLite or PostgreSQL. **A receipt confirms storage**, even for a batch with discrepancies. The receiver can [inspect the result](gateway/README.md#submit-once-and-inspect). If the reply is lost, resubmit the same bytes with the same delivery ID.
 
 [Verification](docs/verification.md) · [Recovery](gateway/recovery.md) · [Security](SECURITY.md) · [MIT license](LICENSE)
