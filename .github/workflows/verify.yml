@@ -116,3 +116,5 @@ jobs:
           git diff --exit-code -- go.mod go.sum
       - name: Exercise the compiled gateway on loopback
         run: make gateway-load PROFILE=smoke PYTHON=python3.12
+      - name: Restart producers from retained input
+        run: LOAD_JOURNAL=wal LOAD_COMMIT_GROUPS=1 LOAD_WARM=1 make gateway-load PROFILE=checkpoint-smoke PYTHON=python3.12

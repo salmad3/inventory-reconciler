@@ -13,6 +13,7 @@ For the gateway, install Go 1.26 or later and enable the Go race detector's nati
 ```sh
 make gateway-test PYTHON=python3.12
 make gateway-load PROFILE=smoke PYTHON=python3.12
+LOAD_JOURNAL=wal LOAD_COMMIT_GROUPS=1 LOAD_WARM=1 make gateway-load PROFILE=checkpoint-smoke PYTHON=python3.12
 ```
 
 The gateway suite uses disposable certificates, loopback listeners and private queues. See [failure drills](../gateway/load/README.md) for longer runs. To check formatting, install the version of Ruff listed in [CI dependencies](../ci/requirements.txt), run `make lint` and then `python3 ci/check_docs.py`.
