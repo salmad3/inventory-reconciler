@@ -27,6 +27,8 @@ Counted   53
 
 The [second set of scans](fixtures/offsetting.json) shows 10 boxes in and 5 out. Both errors disappear in the total.
 
+![From 48 boxes, the register adds 12 and subtracts 7. The scans add 10 and subtract 5. Both end at 53.](docs/diagrams/movements.svg)
+
 ```sh
 python3 -m inventory_core check \
   fixtures/offsetting.json \

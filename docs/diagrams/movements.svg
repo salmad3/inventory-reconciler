@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="620" height="228" viewBox="0 0 620 228" role="img">
+  <title>Two differences cancel at closing</title>
+  <desc>Each mark is one box. The register shows 12 in and 7 out. The scans show 10 in and 5 out. Starting from 48, both give 53.</desc>
+  <style>
+    svg { color: #192536; --muted: #546273; --rule: #d7dde4; --gap: #ae430c; --scan: #2456bd }
+    text { font: 16px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: currentColor; font-variant-numeric: tabular-nums }
+    .head { font-weight: 600 }
+    .id { font: 14px ui-monospace, "SFMono-Regular", Consolas, monospace; fill: var(--muted) }
+    .qty { font-size: 20px; font-weight: 550; text-anchor: end }
+    .sum { font-size: 18px; fill: var(--muted) }
+    .balance { font-weight: 650; font-size: 24px; fill: currentColor; text-anchor: end }
+    @media (prefers-color-scheme: dark) {
+      svg { color: #e8edf4; --muted: #a7b3c2; --rule: #353e49; --gap: #ffad77; --scan: #8aafff }
+    }
+    @media (max-width: 480px) {
+      text, .qty, .sum { font-size: 23px }
+      .id { font-size: 20px }
+      .balance { font-size: 28px }
+    }
+  </style>
+  <defs>
+    <g id="box" fill="currentColor">
+      <path d="M0 3.5 6 0 12 3.5 6 7Z" fill-opacity=".46"/>
+      <path d="M0 3.5 6 7V15L0 11.5Z" fill-opacity=".76"/>
+      <path d="M6 7 12 3.5V11.5L6 15Z"/>
+    </g>
+    <g id="five">
+      <use href="#box"/><use href="#box" x="14"/><use href="#box" x="28"/>
+      <use href="#box" x="42"/><use href="#box" x="56"/>
+    </g>
+    <g id="gap" stroke="var(--gap)" stroke-width="1.4" fill="none">
+      <path d="M.6 4 6 .8 11.4 4V11L6 14.2.6 11Z M.6 11 11.4 4"/>
+    </g>
+  </defs>
+  <text x="4" y="25" class="head">Boxes</text>
+  <text class="head" x="145" y="25">Register</text>
+  <text class="head" x="394" y="25">Scans</text>
+  <path stroke="var(--rule)" d="M4 40H616 M4 174H616"/>
+  <text class="head" x="4" y="73">Received</text>
+  <text class="id" x="4" y="97">in-71</text>
+  <text class="head" x="4" y="134">Shipped</text>
+  <text class="id" x="4" y="158">out-83</text>
+  <g transform="translate(145 70)">
+    <use href="#five"/><use href="#five" x="70"/><use href="#box" x="140"/><use href="#box" x="154"/>
+    <text class="qty" x="219" y="15">+12</text>
+    <g transform="translate(0 61)">
+      <use href="#five"/><use href="#box" x="70"/><use href="#box" x="84"/>
+      <text class="qty" x="219" y="15">−7</text>
+    </g>
+  </g>
+  <g transform="translate(394 70)" color="var(--scan)">
+    <use href="#five"/><use href="#five" x="70"/><use href="#gap" x="140"/><use href="#gap" x="154"/>
+    <text class="qty" x="219" y="15">+10</text>
+    <g transform="translate(0 61)">
+      <use href="#five"/><use href="#gap" x="70"/><use href="#gap" x="84"/>
+      <text class="qty" x="219" y="15">−5</text>
+    </g>
+  </g>
+  <text class="head" x="4" y="210">Closing</text>
+  <text class="sum" x="145" y="210">48 + 12 − 7<tspan x="309">=</tspan></text>
+  <text class="balance" x="364" y="210">53</text>
+  <text class="sum" x="394" y="210">48 + 10 − 5<tspan x="558">=</tspan></text>
+  <text class="balance" x="613" y="210">53</text>
+</svg>
