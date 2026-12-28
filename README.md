@@ -66,6 +66,7 @@ Use stable IDs such as `out-83` for the shipment line and `scan-19` for its scan
 | Find reused or voided scans | [`conflicts`](docs/evidence.md#check-across-reviews) on that index |
 | Send a batch to the register owner | [`gateway submit`](gateway/README.md#submit-once-and-inspect) over mutual TLS |
 | Resume delivery after a restart | [`gateway outbox enqueue`](gateway/README.md#queue-a-review-for-durable-delivery) to save locally, then `gateway outbox drain` to send |
+| Resume an interrupted input file | [`gateway outbox ingest -source-id`](gateway/README.md#resume-a-retained-source) with a dedicated grouped queue |
 
 The optional [Go gateway](gateway/README.md) runs the Python check and stores the assessment in SQLite or PostgreSQL. **A receipt confirms storage**, even for a batch with discrepancies. The receiver can [inspect the result](gateway/README.md#submit-once-and-inspect). If the reply is lost, resubmit the same bytes with the same delivery ID.
 

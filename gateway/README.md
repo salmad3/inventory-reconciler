@@ -329,6 +329,36 @@ After delivery, `outbox show` includes `receipt_unix_us` for new confirmations. 
 
 For a private investigation, add `-timings` to `outbox drain`. It writes one JSON record per completed sender operation to standard error. Redirect it to a protected, fast sink. An unread pipe can delay the sender. The samples contain a phase, an end timestamp and elapsed microseconds. Each completed POST also records one of five outcomes. These distinguish verified receipts, HTTP 429, HTTP 503, retryable attempts with no status, and all other failures. They can reveal traffic patterns. Preserve the normal outbox and receipt checks even when collecting diagnostics.
 
+### Resume a retained source
+
+Use a dedicated grouped queue when a producer might restart without its last output. Save the original newline-delimited file durably before offering the reviews. Assign the file a stable, nonzero lowercase UUID. Give each line a distinct delivery ID.
+
+Initialize the queue once. Run the [consumer](#queue-a-review-for-durable-delivery) separately with the same queue, identity and origin.
+
+```sh
+queue="$HOME/.inventory-north"
+source_id=97d1bd55-773e-44d7-b622-6b2d3d6aa946
+private/gateway outbox init -grouped -dir "$queue" -source-id "$source_id" \
+  -identity "$client" -to "$origin"
+```
+
+On every restart, including after exit 75, give the producer the same file **from the first byte**. It checks the saved length and SHA-256 digest through the last committed newline before accepting new lines. Append only. Even a change in whitespace in that prefix stops the import.
+
+```sh
+private/gateway outbox ingest -dir "$queue" -source-id "$source_id" \
+  -window 4 -capacity-wait 45s < private/reviews.ndjson
+private/gateway outbox checkpoint -dir "$queue"
+```
+
+The journal commits the source position and queued reviews together. Output lists only new entries, each with its `source_line`. The checkpoint reports two line numbers, both starting at zero for an empty queue.
+
+| Field | What it covers |
+| --- | --- |
+| `enqueued_through` | Every line through this one has reached the local journal. `prefix_bytes` and `prefix_sha256` cover those original bytes. |
+| `confirmed_through` | Every line through this one has a saved receipt. If lines 1 and 2 are confirmed and line 3 is held, a receipt for line 4 leaves this at 2. |
+
+Keep the whole file until you have checked the final position, digest and receipts. A checkpoint scans the journal under lock and tracks one position per line. Limit file size and use a new queue and source ID for each segment. Preserve the previous receipts. After restoring a backup, reconcile it against the original evidence before resuming. A valid older copy can pass its own checks.
+
 ### Renew the sender certificate
 
 Verify with the operator that the replacement certificate is enrolled under the same partner UUID and scope. Stop the consumer, keep the same origin, and use the previous leaf's lowercase SHA-256 fingerprint. This operation changes the active certificate binding without rewriting delivery history. Restart the consumer with the replacement identity.
