@@ -62,6 +62,8 @@ In D, moving the synchronous standby alone reduced observations of sessions wait
 
 At second 150 on shared storage, 2,752 of the 2,860 reviews without a reply still awaited dispatch. The oldest had waited 69.02 seconds. With the synchronous pair in memory, the oldest wait across all five-second samples was 4.19 seconds. Check the [source age](README.md#read-the-timing-report) alongside the durable queue size before adding capacity. A larger queue can move the same wait downstream.
 
+![Unconfirmed reviews on shared storage in trial D. At 150 seconds, 2,752 were at the source and 108 had been dispatched. By 190 seconds all had receipts.](../../docs/diagrams/backlog.svg)
+
 ### Disk-backed volumes
 
 Each row scheduled 7,200 reviews over 150 seconds and verified every receipt against the replica. The journaled HFS+ images shared one SSD with the native APFS filesystem. Each image retained a test file across unmount and remount. The tests cover neither independent drives nor power loss.

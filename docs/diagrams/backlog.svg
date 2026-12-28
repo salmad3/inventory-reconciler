@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="620" height="276" viewBox="0 0 620 276" role="img">
+  <title>Reviews awaiting a receipt on shared storage in trial D</title>
+  <desc>The backlog peaked at 2,860 when arrivals ended at 150 seconds. Of those reviews, 2,752 were still at the source and 108 had been dispatched. The five-second samples show the backlog cleared by 190 seconds.</desc>
+  <style>
+    svg { color: #192536; --muted: #546273; --rule: #d7dde4; --blue: #2456bd; --tint: #dce8fc; --paper: #fff }
+    text { fill: currentColor; font: 15px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-variant-numeric: tabular-nums }
+    .axis { color: var(--muted) }
+    .count { font-size: 18px; font-weight: 600; text-anchor: end }
+    .peak { font-size: 19px; font-weight: 600 }
+    @media (prefers-color-scheme: dark) {
+      svg { color: #e8edf4; --muted: #a7b3c2; --rule: #353e49; --blue: #8aafff; --tint: #1f3654; --paper: #0d1117 }
+    }
+    @media (max-width: 480px) {
+      text { font-size: 21px }
+      .peak, .count { font-size: 23px }
+    }
+  </style>
+  <g class="axis" text-anchor="end">
+    <text x="46" y="237">0</text>
+    <text x="46" y="173">1k</text>
+    <text x="46" y="109">2k</text>
+  </g>
+  <path stroke="var(--rule)" d="M56 102H588 M56 166H588 M56 230H588"/>
+  <path id="total" fill="var(--blue)" d="M 56,230 70,223.856 84,221.104 98,223.6 112,222.64 126,218.8 140,219.184
+        154,217.392 168,207.28 182,195.248 196,189.232 210,176.496 224,168.432 238,162.928
+        252,156.592 266,143.024 280,131.824 294,125.04 308,118.448 322,114.224 336,102.576
+        350,97.072 364,82.992 378,75.632 392,73.648 406,67.376 420,66.48 434,63.984
+        448,60.592 462,50.288 476,46.96 490,63.536 504,92.72 518,126.512 532,150.384
+        546,173.488 560,194.864 574,213.424 588,230 Z"/>
+  <path id="waiting" fill="var(--tint)" d="M 56,230 70,230 84,226.352 98,228.336 112,228.976 126,224.56 140,225.072
+        154,222.64 168,213.616 182,201.584 196,195.184 210,182.384 224,174.192 238,168.56
+        252,162.416 266,148.848 280,137.328 294,129.904 308,124.272 322,120.176 336,108.912
+        350,103.024 364,88.176 378,80.752 392,80.496 406,73.072 420,72.816 434,70.768
+        448,65.392 462,57.2 476,53.872 490,69.744 504,97.392 518,131.696 532,157.04
+        546,178.416 560,197.488 574,217.2 588,230 Z"/>
+  <path d="M476 47V230" stroke="var(--blue)" stroke-width="1.5" stroke-dasharray="4 4"/>
+  <circle cx="476" cy="46.96" r="6" fill="var(--blue)" stroke="var(--paper)" stroke-width="2"/>
+  <path d="M588 224a6 6 0 1 1 0 12a6 6 0 1 1 0-12Z" fill="var(--blue)"/>
+  <text class="peak" x="476" y="25" text-anchor="middle">2,860 at 150 s</text>
+  <g class="axis" text-anchor="middle">
+    <text x="56" y="264">0 s</text>
+    <text x="196" y="264">50 s</text>
+    <text x="336" y="264">100 s</text>
+    <text x="476" y="264" style="font-weight:600" color="var(--blue)">150 s</text>
+    <text x="585" y="264">190 s</text>
+  </g>
+  <g transform="translate(53 9)">
+    <path fill="var(--tint)" stroke="var(--blue)" d="M2 9H18V25H2Z"/>
+    <text class="count" x="93" y="24">2,752</text>
+    <text x="108" y="24">waiting at source</text>
+    <path fill="var(--blue)" d="M2 45H18V61H2Z"/>
+    <text class="count" x="93" y="60">108</text>
+    <text x="108" y="60">dispatched</text>
+  </g>
+</svg>
