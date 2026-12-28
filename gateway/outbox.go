@@ -25,7 +25,7 @@ const (
 type outbox struct {
 	root, jobs, done, binding, active string
 	journalFile                       os.FileInfo
-	grouped                           bool
+	grouped, tracked                  bool
 	limit                             int
 	windowed                          bool
 }
@@ -112,7 +112,7 @@ func createSourceBox(dir, binding string, grouped bool, limit int, source string
 	if grouped && initGroup(dir, binding, source) != nil {
 		return nil, errBox
 	}
-	if writeRoute(dir, binding, binding, grouped, limit) != nil || syncDir(filepath.Dir(dir)) != nil {
+	if writeRoute(dir, binding, binding, grouped, source != "", limit) != nil || syncDir(filepath.Dir(dir)) != nil {
 		return nil, errBox
 	}
 	return openBox(dir)
@@ -131,7 +131,8 @@ func openBox(dir string) (*outbox, error) {
 	// the default cap and permit retries while the excess drains.
 	b.limit = defaultPending
 	if len(pin) > 192 {
-		b.grouped = pin[128] == 'G'
+		b.tracked = len(pin) == 197 && pin[128] == 'S'
+		b.grouped = pin[128] == 'G' || b.tracked
 		if !b.grouped && (len(pin) != 197 || pin[128] != 'F') {
 			return nil, errBox
 		}
@@ -158,9 +159,12 @@ func openBox(dir string) (*outbox, error) {
 // Keep the record namespace stable across an explicit certificate rollover.
 // The old certificate fingerprint and the same origin must identify the
 // current route. The operator verifies both grants refer to the same partner.
-func writeRoute(dir, namespace, route string, grouped bool, limit int) error {
+func writeRoute(dir, namespace, route string, grouped, tracked bool, limit int) error {
 	mode := byte('F')
-	if grouped {
+	if tracked {
+		// Older writers must reject this route instead of bypassing the cursor.
+		mode = 'S'
+	} else if grouped {
 		mode = 'G'
 	}
 	raw := append([]byte(namespace+route), mode)
@@ -184,7 +188,7 @@ func rotateSender(dir, base, previous, route string) error {
 	if b.active != routeFor(base, previous) {
 		return errBound
 	}
-	return writeRoute(dir, b.binding, route, b.grouped, b.limit)
+	return writeRoute(dir, b.binding, route, b.grouped, b.tracked, b.limit)
 }
 
 // A separate consumer lease allows enqueue while delivery is blocked.

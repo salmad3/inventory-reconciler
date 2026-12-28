@@ -142,7 +142,7 @@ func TestCapacityRouteCompatibility(t *testing.T) {
 		if _, err = q.enqueue(uuid(100), []byte("new")); err != errFull {
 			t.Fatal("legacy cap bypass")
 		}
-		check(t, writeRoute(q.root, binding, binding, grouped, 0))
+		check(t, writeRoute(q.root, binding, binding, grouped, false, 0))
 		if _, err = openBox(q.root); err == nil {
 			t.Fatal("bad stored limit")
 		}

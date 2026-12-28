@@ -157,6 +157,9 @@ func (b *outbox) groupTx(write bool, fn func(journal) error) error {
 		if j.pending == nil || j.confirmed == nil || meta == nil || string(meta.Get([]byte("namespace"))) != b.binding {
 			return errBox
 		}
+		if (meta.Get([]byte("source")) != nil) != b.tracked {
+			return errBox
+		}
 		return fn(j)
 	})
 	// Replays need no new metadata page. After rolling back the empty

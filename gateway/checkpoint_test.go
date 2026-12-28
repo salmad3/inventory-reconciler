@@ -210,3 +210,59 @@ func TestCheckpointCollisionRollsBackWholeGroup(t *testing.T) {
 		t.Fatal("orphan row after cursor rollback")
 	}
 }
+
+func TestCheckpointValidatesReceiptsAndPositions(t *testing.T) {
+	for _, damage := range []string{"torn", "duplicate", "missing binding"} {
+		t.Run(damage, func(t *testing.T) {
+			b := sourceBox(t, 4)
+			check(t, feed(t, b, sourceLines(t, 1, 2), io.Discard))
+			confirmLine(t, b, 1)
+			check(t, b.groupTx(true, func(j journal) error {
+				key := []byte(uuid(1))
+				switch damage {
+				case "torn":
+					return j.confirmed.Put(key, []byte("damaged"))
+				case "duplicate":
+					e, err := j.current(uuid(1))
+					if err != nil {
+						return err
+					}
+					e.SourceLine = 2
+					return j.save(e)
+				default:
+					return j.meta.Delete([]byte("source"))
+				}
+			}))
+			if _, err := b.enqueue(uuid(3), []byte("outside source")); err == nil {
+				t.Fatal("source fell back to ordinary enqueue")
+			}
+			if _, err := b.checkpoint(); err == nil {
+				t.Fatal("reported an unverifiable confirmation")
+			}
+		})
+	}
+}
+
+func TestCheckpointRouteSurvivesRotation(t *testing.T) {
+	base, pin := "https://example.test", fingerprint([]byte("original"))
+	b, err := createSourceBox(filepath.Join(t.TempDir(), "queue"), routeFor(base, pin), true, 16, uuid(999))
+	check(t, err)
+	data := sourceLines(t, 1)
+	check(t, feed(t, b, data, io.Discard))
+	check(t, rotateSender(b.root, base, pin, routeFor(base, fingerprint(nil))))
+	route, err := readPrivate(filepath.Join(b.root, "route"), 197)
+	check(t, err)
+	if len(route) != 197 || route[128] != 'S' {
+		t.Fatal("older writers could interpret a checkpoint queue as untracked")
+	}
+	reopened, err := openBox(b.root)
+	check(t, err)
+	expectCursor(t, reopened, data, 0)
+}
+
+func TestCheckpointRejectsEmptySourceFlag(t *testing.T) {
+	b := groupedBox(t, "untracked")
+	if err := runOutbox(t.Context(), []string{"ingest", "-dir", b.root, "-source-id", ""}); err == nil {
+		t.Fatal("empty source ID disabled checkpointing")
+	}
+}

@@ -394,7 +394,13 @@ func runOutbox(ctx context.Context, args []string) error {
 	var dwell, capacityWait time.Duration
 	var watch, grouped, timings bool
 	if op == "init" || op == "ingest" {
-		fs.StringVar(&source, "source-id", "", "stable UUID of the retained input stream")
+		fs.Func("source-id", "stable UUID of the retained input stream", func(id string) error {
+			if !validMessage(id) {
+				return errSource
+			}
+			source = id
+			return nil
+		})
 	}
 	switch op {
 	case "init", "drain", "rotate":

@@ -63,22 +63,32 @@ func (b *outbox) checkpoint() (sourceStatus, error) {
 			return errSource
 		}
 		status = sourceStatus{mark, mark.Lines}
-		// One distinct ID per source line. A missing pending row must
-		// never look like a newly confirmed receipt.
-		accounted := int64(j.confirmed.Stats().KeyN)
-		err = j.pending.ForEach(func(k, v []byte) error {
-			e, err := j.box.decode(j.box.jobs, string(k), v)
-			if err != nil || e.SourceLine < 1 || e.SourceLine > mark.Lines {
-				return errBox
+		// A count alone cannot distinguish a torn receipt or a repeated
+		// position from a verified prefix. Check both buckets under one lock.
+		seen := make(map[int64]bool)
+		visit := func(dir string) func([]byte, []byte) error {
+			return func(k, v []byte) error {
+				e, err := b.decode(dir, string(k), v)
+				if err != nil || !validMessage(e.ID) || e.SourceLine < 1 || e.SourceLine > mark.Lines || seen[e.SourceLine] {
+					return errBox
+				}
+				seen[e.SourceLine] = true
+				if dir == b.jobs {
+					if j.confirmed.Get(k) != nil {
+						return errBox
+					}
+					status.Confirmed = min(status.Confirmed, e.SourceLine-1)
+				}
+				return nil
 			}
-			accounted++
-			status.Confirmed = min(status.Confirmed, e.SourceLine-1)
-			return nil
-		})
-		if err != nil {
+		}
+		if err := j.pending.ForEach(visit(b.jobs)); err != nil {
 			return err
 		}
-		if accounted != mark.Lines {
+		if err := j.confirmed.ForEach(visit(b.done)); err != nil {
+			return err
+		}
+		if int64(len(seen)) != mark.Lines {
 			return errBox
 		}
 		return errReplayOnly

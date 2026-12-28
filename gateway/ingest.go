@@ -242,13 +242,8 @@ func (b *outbox) ingestSource(ctx context.Context, src io.ReadCloser, out io.Wri
 			return errSource
 		}
 		position = status.sourcePrefix
-	} else if err := b.groupTx(false, func(j journal) error {
-		if j.meta.Get([]byte("source")) != nil {
-			return errSource
-		}
-		return nil
-	}); err != nil {
-		return err
+	} else if b.tracked {
+		return errSource
 	}
 	size := min(groupSize, b.limit)
 	items := make(chan inputRow, size)
