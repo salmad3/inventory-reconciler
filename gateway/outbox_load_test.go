@@ -591,28 +591,7 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 		report["group_wait_ms"] = groupWait.Milliseconds()
 	}
 	if d.lab != nil {
-		_, replicated, _ := d.lab.change(t, "compare")
-		if replicated != count {
-			t.Fatal("replicated count mismatch")
-		}
-		report["replica_rows"] = replicated
-		if os.Getenv("LOAD_TIMINGS") == "1" {
-			if len(d.lab.waits) == 0 {
-				t.Fatal("missing writer wait samples")
-			}
-			report["writer_5s"] = d.lab.waits
-			if len(d.lab.storage) == 0 {
-				t.Fatal("missing storage samples")
-			}
-			report["storage_5s"] = d.lab.storage
-			report["buffer_mb"] = d.lab.bufferMB
-			report["wal_sync_method"] = d.lab.walSync
-			if d.lab.primarySetupMS <= 0 || d.lab.primarySetupMS > 35000 || d.lab.linkTimeouts < 0 {
-				t.Fatal("invalid primary setup measurements")
-			}
-			report["primary_setup_ms"] = d.lab.primarySetupMS
-			report["link_timeouts"] = d.lab.linkTimeouts
-		}
+		d.lab.checkReplica(t, count, report)
 		if partitioned(p.name) {
 			proofs := []string{"isolated_live_writer", "promotion_veto", "external_fence"}
 			if !shortOutage(p.name) {

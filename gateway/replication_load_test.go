@@ -300,6 +300,32 @@ func (l *failoverLab) change(t *testing.T, command string) (json.RawMessage, int
 	return message.Config, message.Rows, message.Receipts
 }
 
+func (l *failoverLab) checkReplica(t *testing.T, count int, report map[string]any) {
+	t.Helper()
+	_, replicated, _ := l.change(t, "compare")
+	if replicated != count {
+		t.Fatal("replicated count mismatch")
+	}
+	report["replica_rows"] = replicated
+	if os.Getenv("LOAD_TIMINGS") == "1" {
+		if len(l.waits) == 0 {
+			t.Fatal("missing writer wait samples")
+		}
+		report["writer_5s"] = l.waits
+		if len(l.storage) == 0 || l.walSync == "" || l.bufferMB <= 0 {
+			t.Fatal("missing storage samples")
+		}
+		report["storage_5s"] = l.storage
+		report["buffer_mb"] = l.bufferMB
+		report["wal_sync_method"] = l.walSync
+		if l.primarySetupMS <= 0 || l.primarySetupMS > 35000 || l.linkTimeouts < 0 {
+			t.Fatal("invalid primary setup measurements")
+		}
+		report["primary_setup_ms"] = l.primarySetupMS
+		report["link_timeouts"] = l.linkTimeouts
+	}
+}
+
 func (l *failoverLab) startPeer(t *testing.T, d *service) {
 	t.Helper()
 	s := d.site

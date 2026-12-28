@@ -340,6 +340,9 @@ func (d *service) measureCheckpoints(t *testing.T, p stage, ids []string, messag
 		t.Cleanup(func() { s.stop(t, true) })
 	}
 	start := loadStart(t)
+	if d.lab != nil && os.Getenv("LOAD_TIMINGS") == "1" {
+		d.lab.change(t, "sample")
+	}
 	resumed := d.exerciseSources(t, p, sources, senders, start)
 	for _, s := range senders {
 		s.stop(t, false)
@@ -474,14 +477,8 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 		"reply_backlog": observedBacklog(p, reply), "receipt_p99_ms": percentile(reply, .99), "observed_enqueue_p99_ms": percentile(accepted, .99),
 		"observed_confirmation_p99_ms": percentile(complete, .99), "last_15s_p99_ms": percentile(complete[max(0, count-15*p.rate):], .99)}
 	if d.lab != nil {
-		_, replicated, _ := d.lab.change(t, "compare")
-		if replicated != count {
-			t.Fatal("replicated count mismatch")
-		}
-		result["replica_rows"] = replicated
+		d.lab.checkReplica(t, count, result)
 		result["events"] = d.lab.events
-		result["wal_sync_method"] = d.lab.walSync
-		result["buffer_mb"] = d.lab.bufferMB
 		if p.name == "checkpoint-cutover" {
 			if d.lab.blockedStarts != 4 {
 				t.Fatal("missing old writer restart checks")
