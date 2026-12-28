@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="620" height="284" viewBox="0 0 620 284" role="img">
+  <title>A receipt can accompany a discrepancy</title>
+  <desc>For line in-71 the sender reports 10 boxes and the operator expects 12. The receiver stores a review and its receipt together. The sender receives confirmation of storage. The operator can inspect the quantity mismatch.</desc>
+  <style>
+    svg { color: #192536; --muted: #546273; --line: #8391a2; --blue: #2456bd; --warn: #ae430c }
+    text { font: 16px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; fill: currentColor }
+    .label { fill: var(--muted) }
+    .value { font-size: 19px; font-weight: 600 }
+    .quantity { font-size: 28px; font-weight: 600 }
+    .id { font: 16px ui-monospace, "SFMono-Regular", Consolas, monospace }
+    @media (prefers-color-scheme: dark) {
+      svg { color: #e8edf4; --muted: #a7b3c2; --line: #728198; --blue: #8aafff; --warn: #ffad77 }
+    }
+    @media (max-width: 480px) {
+      text, .id { font-size: 22px }
+      .value { font-size: 24px }
+      .quantity { font-size: 31px }
+    }
+  </style>
+  <text class="label" x="124" y="24">Sender’s scans</text>
+  <text class="label" x="496" y="24">Operator’s register</text>
+  <text class="quantity" x="124" y="61" color="var(--blue)">10 boxes</text>
+  <text class="quantity" x="496" y="61">12 boxes</text>
+  <path d="M124 77V81Q124 95 138 95H262 M496 77V81Q496 95 482 95H358" fill="none" stroke="var(--line)" stroke-width="1.6"/>
+  <text class="id" x="310" y="101">in-71</text>
+  <text class="value" x="310" y="143">The receiver saves a review and a receipt</text>
+  <g fill="none" stroke="var(--line)" stroke-width="1.6">
+    <path d="M310 157V163Q310 176 294 176H138Q124 176 124 190V206 M310 157V163Q310 176 326 176H482Q496 176 496 190V206"/>
+    <path d="M117 199L124 207 131 199 M489 199L496 207 503 199"/>
+  </g>
+  <text class="label" x="124" y="237">Sender receives</text>
+  <text class="value" x="124" y="267" color="var(--blue)">Storage receipt</text>
+  <text class="label" x="496" y="237">Operator sees</text>
+  <text class="value" x="496" y="267" color="var(--warn)">Quantity mismatch</text>
+</svg>

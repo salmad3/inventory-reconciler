@@ -79,6 +79,8 @@ When failures have moved a sender through every address since its last verified 
 
 Promotion requires a verified fence, a designated candidate and a comparison of confirmed receipts. Elapsed time alone cannot authorize the switch.
 
+![After the operator fences alpha and checks bravo, bravo becomes primary and charlie becomes its synchronous standby.](../docs/diagrams/promotion.svg)
+
 1. Stop admission on the failed route. Preserve the sender queues. Establish that the former writer cannot accept writes or restart in isolation. Use an independent fencing mechanism. [PostgreSQL's failover guidance](https://www.postgresql.org/docs/16/warm-standby-failover.html) explains why this matters. If fencing is uncertain, leave the service unavailable.
 2. Verify the designated standby's cluster identity, timeline and received WAL. Wait for replay through the last received position. Compare retained receipts with the candidate **before** permitting retries. A deterministic receipt can be recreated by replay and conceal an earlier loss. If a confirmed receipt is missing, stop and investigate.
 3. Promote only the designated standby. Confirm the cascading standby follows the new timeline and is streaming synchronously from the promoted writer. Keep admission closed until the pair can confirm the same history.

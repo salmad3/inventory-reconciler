@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="620" height="256" viewBox="0 0 620 256" role="img">
+  <title>The retry reads the original receipt</title>
+  <desc>The receiver commits the first submission. The 201 response is lost. The sender retries with the original ID and bytes. The receiver reads the existing receipt and returns it with 200.</desc>
+  <style>
+    svg { color: #192536; --muted: #546273; --guide: #bec9d6; --blue: #2456bd; --warn: #ae430c }
+    text { font: 16px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: currentColor }
+    .actor { font-weight: 600 }
+    .center { text-anchor: middle }
+    .action { font-weight: 550; fill: var(--muted) }
+    .code { font: 600 16px ui-monospace, "SFMono-Regular", Consolas, monospace }
+    @media (prefers-color-scheme: dark) {
+      svg { color: #e8edf4; --muted: #a7b3c2; --guide: #445267; --blue: #8aafff; --warn: #ffad77 }
+    }
+    @media (max-width: 480px) { text, .code { font-size: 22px } }
+  </style>
+  <text class="actor" x="4" y="24">Sender</text>
+  <text class="actor" x="472" y="24">Receiver</text>
+  <path stroke="var(--guide)" stroke-width="1.5" d="M106 14V241 M451 14V241"/>
+  <g stroke="currentColor" fill="none" stroke-width="2">
+    <path d="M106 74H450 M441 67L450 74 441 81 M106 184H450 M441 177L450 184 441 191"/>
+  </g>
+  <g class="action">
+    <text x="4" y="81">Send</text>
+    <text x="4" y="191">Retry</text>
+    <text x="472" y="81">Save review</text>
+    <text x="472" y="191">Read receipt</text>
+  </g>
+  <g class="center">
+    <text x="278" y="61">ID and batch</text>
+    <text x="278" y="171">Same ID and bytes</text>
+    <g color="var(--warn)">
+      <path stroke="currentColor" stroke-width="2" stroke-dasharray="6 6" d="M451 126H149"/>
+      <path stroke="currentColor" stroke-width="2.6" d="M125 119L139 133 M125 133L139 119"/>
+      <text x="278" y="113"><tspan class="code">201</tspan> · Reply lost</text>
+    </g>
+    <g color="var(--blue)">
+      <path stroke="currentColor" fill="none" stroke-width="2" d="M451 236H107 M116 229L107 236 116 243"/>
+      <text x="278" y="223"><tspan class="code">200</tspan> · Original receipt</text>
+    </g>
+  </g>
+  <g fill="currentColor">
+    <circle cx="106" cy="74" r="4"/><circle cx="106" cy="184" r="4"/>
+    <circle cx="451" cy="126" r="4" fill="var(--warn)"/><circle cx="451" cy="236" r="4" fill="var(--blue)"/>
+  </g>
+</svg>

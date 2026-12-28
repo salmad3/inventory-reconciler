@@ -4,6 +4,8 @@ A sender submits one count over HTTPS. The gateway checks its client certificate
 
 **A receipt confirms storage.** The operator can inspect the assessment and any later conflicts. The sender receives only the delivery ID and receipt.
 
+![The sender reports 10 boxes for in-71 and the register expects 12. The sender receives a storage receipt and the operator sees a quantity mismatch.](../docs/diagrams/delivery.svg)
+
 ## Try the full path locally
 
 From the repository root, use Go 1.26 or later and Python 3.12 or later on macOS or Linux.
@@ -191,6 +193,8 @@ private/gateway submit -identity "$PWD/private/client" \
 ```
 
 The endpoint accepts `POST /v1/reviews` with `Content-Type: application/json`, a known content length and one `Idempotency-Key` header. The body contains one complete batch of at most 1 MiB and 2,048 records. Compression, trailers, URL parameters and remote registers are unsupported.
+
+![After a lost 201 response, the sender retries the same ID and bytes. The gateway returns the original receipt with status 200.](../docs/diagrams/retry.svg)
 
 | HTTP | Interpretation | Action |
 | --- | --- | --- |
