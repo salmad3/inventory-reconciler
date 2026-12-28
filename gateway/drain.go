@@ -382,17 +382,20 @@ func (d *consumer) run(ctx context.Context, watch bool, out io.Writer) error {
 }
 
 func runOutbox(ctx context.Context, args []string) error {
-	usage := errors.New("usage: gateway outbox init|enqueue|enqueue-group|ingest|drain|show|retry|status|rotate -dir PATH [flags]")
+	usage := errors.New("usage: gateway outbox init|enqueue|enqueue-group|ingest|drain|show|retry|status|checkpoint|rotate -dir PATH [flags]")
 	if len(args) == 0 {
 		return usage
 	}
 	op := args[0]
 	fs := flag.NewFlagSet("outbox "+op, flag.ContinueOnError)
 	dir := fs.String("dir", "", "absolute private outbox path")
-	var identity, base, id, file, previous, addresses string
+	var identity, base, id, file, previous, addresses, source string
 	var rate, startRate, limit, window int
 	var dwell, capacityWait time.Duration
 	var watch, grouped, timings bool
+	if op == "init" || op == "ingest" {
+		fs.StringVar(&source, "source-id", "", "stable UUID of the retained input stream")
+	}
 	switch op {
 	case "init", "drain", "rotate":
 		if op == "init" {
@@ -422,7 +425,7 @@ func runOutbox(ctx context.Context, args []string) error {
 		if op == "enqueue" {
 			fs.StringVar(&file, "batch", "", "private evidence file")
 		}
-	case "status":
+	case "status", "checkpoint":
 	default:
 		return usage
 	}
@@ -446,7 +449,7 @@ func runOutbox(ctx context.Context, args []string) error {
 			if limit < groupSize || limit > maxPending {
 				return errors.New("expected max-pending from 8 through 4096")
 			}
-			_, err = createBox(*dir, route, grouped, limit)
+			_, err = createSourceBox(*dir, route, grouped, limit, source)
 			return err
 		}
 		b, err := openBox(*dir)
@@ -479,6 +482,13 @@ func runOutbox(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if op == "checkpoint" {
+		point, err := b.checkpoint()
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(point)
+	}
 	if op == "status" {
 		d := consumer{box: b}
 		state, err := d.pass(ctx, false)
@@ -498,7 +508,7 @@ func runOutbox(ctx context.Context, args []string) error {
 				return errors.New("expected a window within queue capacity")
 			}
 		}
-		return b.ingest(ctx, os.Stdin, os.Stdout, dwell, capacityWait)
+		return b.ingestSource(ctx, os.Stdin, os.Stdout, dwell, capacityWait, source)
 	}
 	if op == "enqueue-group" {
 		data, err := readPrivate(file, 6*maxBody)

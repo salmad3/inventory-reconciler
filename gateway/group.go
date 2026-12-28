@@ -81,7 +81,7 @@ func parseGroup(raw []byte) ([]evidence, error) {
 	return rows, nil
 }
 
-func initGroup(dir, binding string) error {
+func initGroup(dir, binding, source string) error {
 	db, err := bolt.Open(filepath.Join(dir, groupFile), 0600, nil)
 	if err != nil {
 		return errBox
@@ -93,15 +93,23 @@ func initGroup(dir, binding string) error {
 				return errBox
 			}
 		}
-		return tx.Bucket([]byte("route")).Put([]byte("namespace"), []byte(binding))
+		meta := tx.Bucket([]byte("route"))
+		if err := meta.Put([]byte("namespace"), []byte(binding)); err != nil {
+			return err
+		}
+		if source != "" {
+			j := journal{box: &outbox{binding: binding}, meta: meta}
+			return j.savePrefix(sourcePrefix{Source: source, Digest: fingerprint(nil)})
+		}
+		return nil
 	})
 }
 
 var errReplayOnly = errors.New("journal already contains this prefix")
 
 type journal struct {
-	box                *outbox
-	pending, confirmed *bolt.Bucket
+	box                      *outbox
+	pending, confirmed, meta *bolt.Bucket
 }
 
 // Producers and the consumer share a short local lock. Open one handle per
@@ -144,8 +152,8 @@ func (b *outbox) groupTx(write bool, fn func(journal) error) error {
 		run = db.Update
 	}
 	err = run(func(tx *bolt.Tx) error {
-		j := journal{b, tx.Bucket([]byte("pending")), tx.Bucket([]byte("confirmed"))}
 		meta := tx.Bucket([]byte("route"))
+		j := journal{b, tx.Bucket([]byte("pending")), tx.Bucket([]byte("confirmed")), meta}
 		if j.pending == nil || j.confirmed == nil || meta == nil || string(meta.Get([]byte("namespace"))) != b.binding {
 			return errBox
 		}
@@ -212,6 +220,12 @@ func (b *outbox) enqueueGroup(rows []evidence) ([]entry, error) {
 // Only a windowed stream may commit a shorter, contiguous prefix. The
 // atomic manifest and single-row commands never split a transaction.
 func (b *outbox) storeRows(rows []evidence, prefix bool) ([]entry, error) {
+	return b.storeSourceRows(rows, prefix, sourcePrefix{}, nil)
+}
+
+// The cursor and its rows share a transaction. A producer that lost a race
+// must reopen the source rather than skipping another writer's input.
+func (b *outbox) storeSourceRows(rows []evidence, prefix bool, before sourcePrefix, items []inputRow) ([]entry, error) {
 	if !b.grouped || len(rows) == 0 || len(rows) > groupSize {
 		return nil, errBox
 	}
@@ -226,6 +240,13 @@ func (b *outbox) storeRows(rows []evidence, prefix bool) ([]entry, error) {
 	}
 	entries := make([]entry, 0, len(rows))
 	err := b.groupTx(true, func(j journal) error {
+		mark, err := j.prefix()
+		if err != nil {
+			return err
+		}
+		if mark != before || (mark.Source != "" && len(items) != len(rows)) {
+			return errSource
+		}
 		now := time.Now().UnixMilli()
 		var fresh []int
 		for _, r := range rows {
@@ -234,11 +255,16 @@ func (b *outbox) storeRows(rows []evidence, prefix bool) ([]entry, error) {
 			switch {
 			case errors.Is(err, os.ErrNotExist):
 				e = entry{ID: r.ID, Body: r.Body, Digest: digest, State: "pending", Created: now}
+				if mark.Source != "" {
+					e.SourceLine = mark.Lines + int64(len(entries)) + 1
+				}
 				fresh = append(fresh, len(entries))
 			case err != nil:
 				return err
 			case e.Digest != digest:
 				return errReuse
+			case mark.Source != "":
+				return errors.New("duplicate message ID at a new source position")
 			}
 			entries = append(entries, e)
 		}
@@ -267,6 +293,13 @@ func (b *outbox) storeRows(rows []evidence, prefix bool) ([]entry, error) {
 			if err := j.save(entries[i]); err != nil {
 				return err
 			}
+		}
+		if mark.Source != "" {
+			next := items[len(entries)-1].prefix
+			if next.Source != mark.Source || next.Lines != mark.Lines+int64(len(entries)) || next.Bytes <= mark.Bytes {
+				return errSource
+			}
+			return j.savePrefix(next)
 		}
 		return nil
 	})

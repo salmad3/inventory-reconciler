@@ -41,6 +41,7 @@ type entry struct {
 	Code           int    `json:"http_status,omitempty"`
 	Receipt        string `json:"receipt,omitempty"`
 	ReceivedAt     int64  `json:"receipt_unix_us,omitempty"`
+	SourceLine     int64  `json:"source_line,omitempty"`
 	FinalAttemptUS int64  `json:"final_attempt_us,omitempty"`
 }
 
@@ -90,6 +91,13 @@ func newBox(dir, binding string) (*outbox, error) {
 }
 
 func createBox(dir, binding string, grouped bool, limit int) (*outbox, error) {
+	return createSourceBox(dir, binding, grouped, limit, "")
+}
+
+func createSourceBox(dir, binding string, grouped bool, limit int, source string) (*outbox, error) {
+	if source != "" && (!grouped || !validMessage(source)) {
+		return nil, errSource
+	}
 	if limit < groupSize || limit > maxPending || !filepath.IsAbs(dir) || !receiptPattern.MatchString(binding) || os.Mkdir(dir, 0700) != nil {
 		return nil, errBox
 	}
@@ -101,7 +109,7 @@ func createBox(dir, binding string, grouped bool, limit int) (*outbox, error) {
 	if publish(dir, ".gitignore", []byte("*\n")) != nil {
 		return nil, errBox
 	}
-	if grouped && initGroup(dir, binding) != nil {
+	if grouped && initGroup(dir, binding, source) != nil {
 		return nil, errBox
 	}
 	if writeRoute(dir, binding, binding, grouped, limit) != nil || syncDir(filepath.Dir(dir)) != nil {

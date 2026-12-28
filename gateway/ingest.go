@@ -3,8 +3,10 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash"
 	"io"
 	"math/rand/v2"
 	"os"
@@ -63,8 +65,9 @@ func collect[T any](ctx context.Context, src <-chan T, limit int, wait time.Dura
 }
 
 type inputRow struct {
-	row evidence
-	at  time.Time
+	row    evidence
+	prefix sourcePrefix
+	at     time.Time
 }
 
 // A stream may choose a smaller high-water mark without changing the
@@ -79,8 +82,20 @@ func (b outbox) producerWindow(n int) (*outbox, error) {
 }
 
 func readStream(ctx context.Context, src io.Reader, items chan<- inputRow, outstanding chan struct{}) error {
+	return readSource(ctx, src, items, outstanding, sourcePrefix{})
+}
+
+func readSource(ctx context.Context, src io.Reader, items chan<- inputRow, outstanding chan struct{}, mark sourcePrefix) error {
 	defer close(items)
 	input := bufio.NewReaderSize(src, 2*maxBody)
+	var h hash.Hash
+	if mark.Source != "" {
+		var err error
+		h, err = verifyPrefix(ctx, input, mark)
+		if err != nil {
+			return err
+		}
+	}
 	bad := errors.New("invalid or incomplete input line")
 	for {
 		// Count decoded rows through the complete acknowledgment. The
@@ -104,8 +119,14 @@ func readStream(ctx context.Context, src io.Reader, items chan<- inputRow, outst
 		if err != nil || len(rows) != 1 || len(rows[0].Body) > maxBody {
 			return bad
 		}
+		if h != nil {
+			h.Write(raw)
+			mark.Lines++
+			mark.Bytes += int64(len(raw))
+			mark.Digest = hex.EncodeToString(h.Sum(nil))
+		}
 		select {
-		case items <- inputRow{rows[0], time.Now()}:
+		case items <- inputRow{row: rows[0], at: time.Now(), prefix: mark}:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -201,17 +222,39 @@ func (w *capacityWaiter) run(ctx context.Context, write func() error) (int, erro
 // Only a complete response line transfers responsibility for its entries.
 // On a broken pipe, replay every unconfirmed ID using its original bytes.
 func (b *outbox) ingest(ctx context.Context, src io.ReadCloser, out io.Writer, wait, capacityWait time.Duration) error {
+	return b.ingestSource(ctx, src, out, wait, capacityWait, "")
+}
+
+func (b *outbox) ingestSource(ctx context.Context, src io.ReadCloser, out io.Writer, wait, capacityWait time.Duration, source string) error {
+	defer src.Close()
 	if !b.grouped || wait < time.Millisecond || wait > time.Second || capacityWait < 0 || capacityWait > time.Minute {
 		return errBox
 	}
 	ctx, stop := context.WithCancel(ctx)
-	defer src.Close()
 	defer stop()
+	var position sourcePrefix
+	if source != "" {
+		status, err := b.checkpoint()
+		if err != nil {
+			return err
+		}
+		if source != status.Source {
+			return errSource
+		}
+		position = status.sourcePrefix
+	} else if err := b.groupTx(false, func(j journal) error {
+		if j.meta.Get([]byte("source")) != nil {
+			return errSource
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	size := min(groupSize, b.limit)
 	items := make(chan inputRow, size)
 	outstanding := make(chan struct{}, size)
 	done := make(chan error, 1)
-	go func() { done <- readStream(ctx, src, items, outstanding) }()
+	go func(initial sourcePrefix) { done <- readSource(ctx, src, items, outstanding, initial) }(position)
 	enc := json.NewEncoder(out)
 	for {
 		itemsToWrite, err := collect(ctx, items, size, wait, func(r inputRow) time.Time { return r.at })
@@ -241,12 +284,13 @@ func (b *outbox) ingest(ctx context.Context, src io.ReadCloser, out io.Writer, w
 			var saved []entry
 			_, err := retry.run(ctx, func() error {
 				var err error
-				saved, err = b.storeRows(rows, b.windowed)
+				saved, err = b.storeSourceRows(rows, b.windowed, position, itemsToWrite[:len(rows)])
 				return err
 			})
 			if err != nil {
 				return err
 			}
+			position = itemsToWrite[len(saved)-1].prefix
 			for i := range saved {
 				saved[i].Body = nil
 			}
