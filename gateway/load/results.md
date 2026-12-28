@@ -2,6 +2,31 @@
 
 Keep each review at its source until the sender confirms a durable enqueue. With a window of four per sender, the combined outboxes held at most 64 pending reviews. In one [delayed rollback run](#delayed-commits), another 928 scheduled reviews waited at their sources. The receiver eventually confirmed all 1,120.
 
+## Source checkpoints
+
+In the [150-second drill](README.md#recovery-during-sustained-arrivals), the driver discarded every producer’s output and restarted eight producers during a 15-second consumer outage. Each run scheduled 48 reviews per second. The observer checked each queue about once per second. Its confirmation time includes the wait for earlier receipts in that file and the cost of checking the journal.
+
+| Receiver and load | Reply p99 | Confirmation p99 | Unconfirmed at 150 s | Drain time | Recovery |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Replicated PostgreSQL, busy disk | 25.93 s | 26.74 s | 396 | 9.86 s | Failed |
+| SQLite, busy disk | 33.73 s | 34.45 s | 1,266 | 25.11 s | Failed |
+| Replicated PostgreSQL, lighter load | 18.99 s | 19.77 s | 54 | 0.96 s | Passed at 131 s |
+| SQLite, standalone | 14.22 s | 14.89 s | 50 | 0.96 s | Passed at 64 s |
+
+Each run verified all 7,200 receipts. At 150 seconds on the busy disk, the observer still lacked enqueue confirmations for 360 PostgreSQL reviews and 1,204 SQLite reviews. The outboxes could hold only 64 unconfirmed reviews in total per run. Neither busy run exhausted the producer’s capacity budget.
+
+The first two runs overlapped on one Mac with a cutover drill, other storage tests and the Go race detector. The PostgreSQL repeat overlapped with the cutover and race tests. PostgreSQL dispatched groups immediately. SQLite reused its rollback journal and waited up to 5 ms. The runs started at different times. These timings cannot establish which store is faster.
+
+In an earlier overload control, a test worker held the SQLite writer lock for an extra 175 ms before committing changes. Even full groups of eight could sustain fewer than 46 reviews per second. At 48 per second, observed confirmation p99 reached 101.02 seconds. All 7,200 receipts eventually matched.
+
+### Promotion under load
+
+The first two attempts at the five-minute cutover stopped before promotion. After fencing, the first standby still had 32 bytes of received log beyond its replay position. In the second drill the gap was 256 bytes. Neither position moved during the 15-second check. The lab refused both promotions.
+
+In a third drill with less competing disk traffic, the standby passed the same checks. It held all 4,972 receipts confirmed before promotion. The fence blocked four attempts to restart the former writer. Senders recorded 173 HTTP 429 responses, three HTTP 503 responses and 156 retryable attempts without an HTTP status. All 14,400 reviews matched the surviving pair.
+
+The last gateway restarted at 220 seconds. At 268 seconds the observer completed its first 15 consecutive checks covering every review older than five seconds. Arrivals continued at 48 per second until 300 seconds. Receipt p99 reached 8.88 seconds. Observed confirmation p99 was 9.70 seconds overall and 1.61 seconds for reviews due in the final 15 seconds. The test used PostgreSQL 18.7 with 128 MiB of shared buffers per node and `fsync_writethrough`. All nodes shared one host.
+
 ## Shared storage
 
 Three PostgreSQL workloads shared one Mac with eight [SQLite drills](#sqlite-storage). Each PostgreSQL workload scheduled 7,200 reviews at 48 per second. Each of 16 senders retained at most four unconfirmed reviews in its outbox. Once those slots filled, later reviews waited at their sources. The clock kept running.
@@ -162,6 +187,8 @@ All eight runs verified 1,120 receipts each, including 22 lost replies. Under co
 During [trial D](#synchronous-replication), all four outboxes recovered the 22 dropped replies and confirmed all 1,120 reviews each. Receipt p99 reached 84.74 seconds on shared storage and 93.27 seconds with only the sender journals in memory. Moving the receiver alone gave 19.88 seconds. Moving both gave 7.28 seconds.
 
 ### Direct submissions
+
+In a [paired drill](README.md#durable-delivery-under-the-same-faults) with journal reuse and a 175 ms commit delay, the direct sender exhausted its retries for six of 1,120 reviews. Replay recovered two existing receipts and created four. The outbox recovered all 22 discarded replies and confirmed every review at 9.21 seconds p99. It could keep retrying after the direct sender stopped.
 
 During trial D, the direct client on shared storage received 450 of 1,120 confirmations. The client shed 438 and exhausted its retries for 232. Replay found 10 receipts and created 660. The paced run on shared storage stopped at a locked SQLite index during the audit. Its receipt count remains unknown.
 

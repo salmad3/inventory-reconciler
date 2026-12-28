@@ -42,6 +42,43 @@ Repeat the paired drills with `LOAD_JOURNAL=persist`. Leave `LAB_STORAGE` unset 
 
 Each test creates fresh directories. The input file stays on the original filesystem. For simultaneous runs of `faults` and `durable-faults`, give each process the same `LOAD_START_AT` in RFC 3339 format. Choose a time within the next five minutes and allow for setup. A process that misses the start fails the test. Compare [receipt times](results.md#sqlite-storage) on the storage you intend to deploy.
 
+## Recovery during sustained arrivals
+
+Use the [checkpoint drill](../checkpoint_load_test.go) to test whether the sender can catch up as new reviews arrive. It runs the compiled `init`, `ingest`, `checkpoint`, `drain` and `serve` commands. The receiver checks synthetic inventory over mutual TLS on loopback.
+
+```sh
+LOAD_JOURNAL=persist LOAD_COMMIT_GROUPS=1 LOAD_COMMIT_WAIT=5ms \
+  LOAD_ADMISSION=1s LOAD_WARM=1 LOAD_TIMINGS=1 OUTBOX_RATE=48 \
+  make gateway-load PROFILE=checkpoint PYTHON=python3.12
+```
+
+For PostgreSQL, follow the [database setup](../../docs/verification.md#run-the-full-database-suite) first. Use `PROFILE=checkpoint` for the same sender outage or `checkpoint-cutover` to include a partition and promotion.
+
+```sh
+LOAD_PYTHON="$PWD/.venv/bin/python" LOAD_JOURNAL=replicated \
+  LOAD_STORAGE_WAIT=9s LOAD_COMMIT_GROUPS=1 LOAD_COMMIT_WAIT=5ms \
+  LOAD_ADMISSION=100ms LOAD_WARM=1 LOAD_TIMINGS=1 OUTBOX_RATE=48 \
+  make gateway-load PROFILE=checkpoint-cutover PYTHON=python3.12
+```
+
+The driver syncs 16 private [source files](../README.md#resume-a-retained-source) before timing begins. Set `OUTBOX_RATE` from 16 to 160 reviews per second across all sources. Each producer uses a four-entry window, a 500 ms group wait and a 45-second capacity budget. Each consumer can make up to 40 attempts per second.
+
+The driver discards producer output, kills eight producers and verifies that each has a partial checkpoint. It reopens their files from the beginning. Overdue lines are available immediately and the original arrival clock keeps running.
+
+| Profile | Arrivals | Interruption |
+| --- | ---: | --- |
+| `checkpoint-smoke` | 8 s | Consumers stop at 2 s and restart at 4 s. Producers stop at 3 s. |
+| `checkpoint` | 150 s | Consumers stop at 30 s and restart at 45 s. Producers stop at 36 s. |
+| `checkpoint-cutover` | 300 s | Producers stop at 84 s during the [cutover drill](#read-the-timing-report). The last gateway restarts at 220 s. |
+
+The driver schedules each producer restart one second after the interruption. A capacity timeout allows one replay and still fails the test. After arrivals end, the driver allows another 120 seconds for all sources to finish. The audit checks the source digests, line positions and receipts against the original inputs and the receiver. Replicated runs also compare the database tables.
+
+### Reading the checkpoint report
+
+The `CHECKPOINT` line measures time from scheduled arrival. `receipt_p99_ms` ends when the sender validates the HTTP reply. The observer runs `outbox checkpoint` about once a second per queue. Its enqueue and confirmation times include polling, command startup, verification and sync. A later receipt waits for any earlier gap in that file. Each backlog gives the peak at one-second samples, the number still outstanding at the end of arrivals and the extra time to finish.
+
+For the long runs, each sample must cover every review older than five seconds for 15 consecutive seconds after service returns. The final 15 samples must also pass. `caught_up_s` gives the end of the first qualifying interval, or zero on failure. This test threshold distinguishes [recovery under load](results.md#source-checkpoints) from an eventual drain. The short smoke test checks correctness only.
+
 ## Producer restarts
 
 Run the [producer drill](../producer_load_test.go) with the receiver settings you intend to use. Each invocation creates its own empty store.
