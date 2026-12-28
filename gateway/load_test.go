@@ -35,18 +35,24 @@ func constrained(mode string) bool { return mode == "pressure" || mode == "press
 
 func schedule(mode string) []stage {
 	switch mode {
-	case "outbox", "contention", "pressure", "pressure-long", "handoff", "endurance", "paired", "startup", "partition", "cutover", "outage", "outage-cutover":
-		rate := 160
+	case "checkpoint-smoke", "checkpoint", "checkpoint-cutover", "outbox", "contention", "pressure", "pressure-long",
+		"handoff", "endurance", "paired", "startup", "partition", "cutover", "outage", "outage-cutover":
+		rate, minimum := 160, 1
+		if checkpointProfile(mode) {
+			rate, minimum = 48, participants
+		}
 		if raw, ok := os.LookupEnv("OUTBOX_RATE"); ok {
 			value, err := strconv.Atoi(raw)
-			if err != nil || value < 1 || value > 160 {
+			if err != nil || value < minimum || value > 160 {
 				return nil
 			}
 			rate = value
 		}
 		seconds := 60
 		switch mode {
-		case "pressure-long":
+		case "checkpoint-smoke":
+			seconds = 8
+		case "checkpoint", "pressure-long":
 			seconds = 150
 		case "startup":
 			seconds = 15
@@ -54,7 +60,7 @@ func schedule(mode string) []stage {
 			seconds = 120
 		case "outage", "outage-cutover":
 			seconds = 45
-		case "endurance", "partition", "cutover":
+		case "endurance", "partition", "cutover", "checkpoint-cutover":
 			seconds = 300
 		}
 		return []stage{{mode, seconds, rate}}
@@ -523,11 +529,13 @@ func TestGatewayLoad(t *testing.T) {
 	}
 	var journal string
 	var lab *failoverLab
-	if constrained(mode) || mode == "handoff" || mode == "endurance" || mode == "paired" || mode == "startup" || partitioned(mode) {
+	partition := partitioned(mode) || mode == "checkpoint-cutover"
+	replicatedSource := checkpointProfile(mode) && os.Getenv("LOAD_JOURNAL") == "replicated"
+	if partition || replicatedSource || constrained(mode) || mode == "handoff" || mode == "endurance" || mode == "paired" || mode == "startup" {
 		if os.Getenv("LOAD_JOURNAL") != "replicated" {
 			t.Fatal("expected disposable replicated cluster")
 		}
-		lab = prepareReplication(t, s, partitioned(mode))
+		lab = prepareReplication(t, s, partition)
 		journal = "replicated"
 	} else {
 		journal = loadJournal(t, s)
@@ -555,6 +563,10 @@ func TestGatewayLoad(t *testing.T) {
 	d.start(t)
 	if lab != nil {
 		lab.startPeer(t, &d)
+	}
+	if checkpointProfile(mode) {
+		d.measureCheckpoints(t, stages[0], identities, messages, journal)
+		return
 	}
 	if mode == "producers" {
 		d.measureProducers(t, identities, messages, journal)

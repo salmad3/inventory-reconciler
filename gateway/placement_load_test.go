@@ -16,6 +16,8 @@ func TestLoadStoragePlacement(t *testing.T) {
 		{"writer", "faults", "persist", true, false, true},
 		{"senders", "durable-faults", "wal", false, true, true},
 		{"all", "producers", "delete", true, true, true},
+		{"all", "checkpoint", "persist", true, true, true},
+		{"split-all", "checkpoint-cutover", "replicated", false, true, true},
 		{"candidate", "pressure", "replicated", false, false, true},
 		{"pair", "cutover", "replicated", false, false, true},
 		{"split", "pressure-long", "replicated", false, false, true},
@@ -66,7 +68,7 @@ func placement(mode, profile, journal string) (writer, senders bool, err error) 
 			return false, true, nil
 		}
 	}
-	hasQueues := profile == "outbox" || profile == "durable-faults" || profile == "contention" || profile == "producers"
+	hasQueues := checkpointProfile(profile) || profile == "outbox" || profile == "durable-faults" || profile == "contention" || profile == "producers"
 	sqlite := journal == "" || journal == "delete" || journal == "persist" || journal == "wal"
 	switch {
 	case mode == "writer" && sqlite:

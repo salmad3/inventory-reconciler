@@ -1,0 +1,521 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestCheckpointSchedules(t *testing.T) {
+	t.Setenv("OUTBOX_RATE", "48")
+	for name, seconds := range map[string]int{"checkpoint-smoke": 8, "checkpoint": 150, "checkpoint-cutover": 300} {
+		plan := schedule(name)
+		if len(plan) != 1 || plan[0] != (stage{name, seconds, 48}) {
+			t.Fatal("missing CLI workload", name)
+		}
+	}
+	for _, rate := range []string{"0", "15", "161", "bad"} {
+		t.Setenv("OUTBOX_RATE", rate)
+		if schedule("checkpoint") != nil {
+			t.Fatal("unsupported source rate", rate)
+		}
+	}
+}
+
+func TestSourceProgressRequiresAnUnbrokenPrefix(t *testing.T) {
+	start := time.Now()
+	p := checkpointTrace{source: uuid(7), peer: 0, rate: 16, rows: 3, started: start, accepted: make([]time.Duration, 3), complete: make([]time.Duration, 3)}
+	point := sourceStatus{sourcePrefix{Source: p.source, Lines: 2}, 1}
+	if err := p.observe(point, start.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if p.accepted[1] != time.Second || p.complete[0] != 2*time.Second || p.complete[1] != 0 {
+		t.Fatal("wrong completion clock")
+	}
+	for _, bad := range []sourceStatus{
+		{sourcePrefix{Source: p.source, Lines: 1}, 1},
+		{sourcePrefix{Source: p.source, Lines: 2}, 0},
+		{sourcePrefix{Source: p.source, Lines: 2}, 3},
+		{sourcePrefix{Source: uuid(2), Lines: 2}, 1},
+		{sourcePrefix{Source: p.source, Lines: 4}, 4},
+	} {
+		if p.observe(bad, start.Add(4*time.Second)) == nil {
+			t.Fatal("invalid progress accepted")
+		}
+	}
+	point.Lines = 3
+	point.Confirmed = 3
+	if p.observe(point, start.Add(time.Second)) == nil {
+		t.Fatal("future arrivals counted")
+	}
+	check(t, p.observe(point, start.Add(6*time.Second)))
+	if p.complete[0] != 2*time.Second || p.complete[1] != 5*time.Second || p.complete[2] != 4*time.Second {
+		t.Fatal("lost prefix observations")
+	}
+}
+
+func checkpointProfile(name string) bool {
+	return name == "checkpoint-smoke" || name == "checkpoint" || name == "checkpoint-cutover"
+}
+
+// Each source is an independent, retained NDJSON file. The producer never
+// sees a row before its scheduled arrival, even when it restarts at byte zero.
+type checkpointTrace struct {
+	source, queue, path, binary string
+	peer, rate, rows            int
+	started                     time.Time
+	accepted, complete          []time.Duration
+	last                        sourceStatus
+	bytes                       int64
+	digest                      string
+	restarts, timeouts          int
+}
+
+func (p *checkpointTrace) due(i int) time.Time {
+	return p.started.Add(time.Duration(i*participants+p.peer) * time.Second / time.Duration(p.rate))
+}
+
+// Timestamp the first checkpoint observed by an external process, including
+// the command's startup, the journal sync and the polling interval. An
+// out-of-order receipt cannot advance this clock past an earlier gap.
+func (p *checkpointTrace) observe(s sourceStatus, now time.Time) error {
+	if s.Source != p.source || s.Lines < p.last.Lines || s.Lines > int64(p.rows) || s.Confirmed < p.last.Confirmed || s.Confirmed > s.Lines ||
+		(s.Lines > 0 && now.Before(p.due(int(s.Lines)-1))) {
+		return errors.New("invalid source progress")
+	}
+	for i := int(p.last.Lines); i < int(s.Lines); i++ {
+		p.accepted[i] = now.Sub(p.due(i))
+	}
+	for i := int(p.last.Confirmed); i < int(s.Confirmed); i++ {
+		p.complete[i] = now.Sub(p.due(i))
+	}
+	p.last = s
+	return nil
+}
+
+func (p *checkpointTrace) command(ctx context.Context, op string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, p.binary, append([]string{"outbox", op, "-dir", p.queue}, args...)...)
+	cmd.Env = []string{"GOMAXPROCS=1"}
+	return cmd
+}
+
+func (p *checkpointTrace) poll(ctx context.Context) error {
+	next := p.started.Add(time.Second + time.Duration(p.peer)*time.Second/participants)
+	for {
+		if err := waitUntil(ctx, next); err != nil {
+			return err
+		}
+		raw, err := p.command(ctx, "checkpoint").Output()
+		if err != nil {
+			return fmt.Errorf("read checkpoint: %w", err)
+		}
+		var status sourceStatus
+		if err := json.Unmarshal(raw, &status); err != nil {
+			return err
+		}
+		if err := p.observe(status, time.Now()); err != nil {
+			return err
+		}
+		if status.Confirmed == int64(p.rows) {
+			if status.Bytes != p.bytes || status.Digest != p.digest {
+				return errors.New("final source prefix mismatch")
+			}
+			return nil
+		}
+		next = maxTime(next.Add(time.Second), time.Now())
+	}
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// Drop the producer's entire stdout. Resume can rely only on the original
+// source and the journal left by the killed process.
+func (p *checkpointTrace) send(ctx context.Context) error {
+	f, err := os.Open(p.path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	in := bufio.NewReaderSize(f, 2*maxBody)
+	cmd := p.command(ctx, "ingest", "-source-id", p.source, "-window", "4", "-wait", "500ms", "-capacity-wait", "45s")
+	pipe, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	for i := range p.rows {
+		var line []byte
+		if line, err = in.ReadSlice('\n'); err != nil {
+			break
+		}
+		if err = waitUntil(ctx, p.due(i)); err != nil {
+			break
+		}
+		if _, err = pipe.Write(line); err != nil {
+			break
+		}
+	}
+	pipe.Close()
+	if exit := cmd.Wait(); exit != nil {
+		return exit
+	}
+	return err
+}
+
+func (p *checkpointTrace) produce(ctx context.Context, killAt time.Duration) error {
+	if p.peer%2 == 0 {
+		deadline := p.started.Add(killAt)
+		child, cancel := context.WithDeadline(ctx, deadline)
+		err := p.send(child)
+		expired := child.Err() == context.DeadlineExceeded
+		cancel()
+		var exit *exec.ExitError
+		if !expired || !errors.As(err, &exit) || exit.ExitCode() != -1 {
+			return errors.New("producer interruption not verified")
+		}
+		raw, err := p.command(ctx, "checkpoint").Output()
+		if err != nil {
+			return err
+		}
+		var mark sourceStatus
+		if json.Unmarshal(raw, &mark) != nil || mark.Source != p.source || mark.Lines == 0 || mark.Lines >= int64(p.rows) {
+			return errors.New("expected a partial checkpoint after interruption")
+		}
+		p.restarts++
+		if err = waitUntil(ctx, deadline.Add(time.Second)); err != nil {
+			return err
+		}
+	}
+	err := p.send(ctx)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 75 {
+		// Audit a second pass without turning a missed capacity deadline green.
+		p.timeouts++
+		return p.send(ctx)
+	}
+	return err
+}
+
+func (d *service) retainedSources(t *testing.T, p stage, messages io.Reader) []*checkpointTrace {
+	t.Helper()
+	sources := make([]*checkpointTrace, participants)
+	files := make([]*os.File, participants)
+	for i := range sources {
+		file, err := os.CreateTemp(d.storage.source, "source-*")
+		check(t, err)
+		t.Cleanup(func() { _ = file.Close() })
+		files[i] = file
+		sources[i] = &checkpointTrace{peer: i, rate: p.rate, source: uuid(5000 + i), path: file.Name(), queue: filepath.Join(d.storage.senders, fmt.Sprintf("queue-%d", i)), binary: d.binary}
+	}
+	reader := bufio.NewReaderSize(messages, maxBody+1)
+	for i := range p.rate * p.seconds {
+		line, err := reader.ReadSlice('\n')
+		check(t, err)
+		peer := i % participants
+		check(t, json.NewEncoder(files[peer]).Encode(evidence{uuid(i + 1), line[:len(line)-1]}))
+		sources[peer].rows++
+	}
+	if _, err := reader.Peek(1); err != io.EOF {
+		t.Fatal("unexpected source suffix")
+	}
+	for i, f := range files {
+		check(t, f.Sync())
+		_, err := f.Seek(0, io.SeekStart)
+		check(t, err)
+		hash := sha256.New()
+		s := sources[i]
+		s.bytes, err = io.Copy(hash, f)
+		check(t, err)
+		s.digest = hex.EncodeToString(hash.Sum(nil))
+		s.accepted = make([]time.Duration, s.rows)
+		s.complete = make([]time.Duration, s.rows)
+		check(t, f.Close())
+	}
+	check(t, syncDir(d.storage.source))
+	return sources
+}
+
+type sourceBacklog struct {
+	Peak      int   `json:"peak"`
+	Remaining int   `json:"at_end_of_arrivals"`
+	DrainMS   int64 `json:"drain_ms"`
+}
+
+// Subtract each observed row independently. A gap at one sender must
+// not make every later receipt at another sender disappear.
+func observedBacklog(p stage, deltas []time.Duration) sourceBacklog {
+	observations := make([]int, p.seconds+1)
+	var last time.Duration
+	for i, lag := range deltas {
+		at := time.Duration(i)*time.Second/time.Duration(p.rate) + lag
+		last = max(last, at)
+		second := int((at + time.Second - 1) / time.Second)
+		if second <= p.seconds {
+			observations[max(1, second)]++
+		}
+	}
+	var report sourceBacklog
+	for _, completed := range observations[1:] {
+		report.Remaining += p.rate - completed
+		report.Peak = max(report.Peak, report.Remaining)
+	}
+	report.DrainMS = max(0, last-time.Duration(p.seconds)*time.Second).Milliseconds()
+	return report
+}
+
+// Require a complete 15-second interval back within five seconds of the
+// arrival schedule. Late draining alone cannot satisfy this check.
+func caughtUp(p stage, complete []time.Duration, after int) (int, int) {
+	var through, peak, stable, first int
+	for second := 1; second <= p.seconds; second++ {
+		now := time.Duration(second) * time.Second
+		for through < second*p.rate && time.Duration(through)*time.Second/time.Duration(p.rate)+complete[through] <= now {
+			through++
+		}
+		peak = max(peak, second*p.rate-through)
+		if second <= after || through < (second-5)*p.rate {
+			stable = 0
+			continue
+		}
+		stable++
+		if stable == 15 && first == 0 {
+			first = second
+		}
+	}
+	if stable < 15 {
+		return 0, peak
+	}
+	return first, peak
+}
+
+func TestCatchUpBeforeArrivalsEnd(t *testing.T) {
+	p := stage{"checkpoint", 40, 2}
+	done := make([]time.Duration, 80)
+	done[0] = 23 * time.Second
+	if when, peak := caughtUp(p, done, 15); when != 37 || peak != 44 {
+		t.Fatal(when, peak)
+	}
+	done[60] = 20 * time.Second
+	if when, _ := caughtUp(p, done, 15); when != 0 {
+		t.Fatal("credited a second backlog before drain")
+	}
+}
+
+func (d *service) measureCheckpoints(t *testing.T, p stage, ids []string, messages io.Reader, mode string) {
+	t.Helper()
+	sources := d.retainedSources(t, p, messages)
+	senders := make([]*loadSender, len(ids))
+	for i, dir := range ids {
+		src := sources[i]
+		check(t, src.command(t.Context(), "init", "-source-id", src.source, "-grouped", "-identity", dir, "-to", "https://"+d.addr).Run())
+		box, err := openBox(src.queue)
+		check(t, err)
+		s := &loadSender{dir: dir, box: box}
+		if d.lab != nil {
+			s.addresses = d.addr + "," + d.lab.other.addr
+			if i%2 == 1 {
+				s.addresses = d.lab.other.addr + "," + d.addr
+			}
+		}
+		s.start(t, d)
+		senders[i] = s
+		t.Cleanup(func() { s.stop(t, true) })
+	}
+	start := loadStart(t)
+	resumed := d.exerciseSources(t, p, sources, senders, start)
+	for _, s := range senders {
+		s.stop(t, false)
+	}
+	d.stop(t, false)
+	if d.lab != nil {
+		d.lab.other.stop(t, false)
+	}
+	d.auditSources(t, p, mode, sources, senders, start, resumed)
+}
+
+func (d *service) exerciseSources(t *testing.T, p stage, sources []*checkpointTrace, senders []*loadSender, start time.Time) int {
+	t.Helper()
+	ctx, cancel := context.WithDeadline(t.Context(), start.Add(time.Duration(p.seconds+120)*time.Second))
+	var workers sync.WaitGroup
+	defer func() {
+		cancel()
+		workers.Wait()
+		if t.Failed() {
+			var enqueued, confirmed int64
+			for _, src := range sources {
+				enqueued += src.last.Lines
+				confirmed += src.last.Confirmed
+			}
+			t.Logf("last observed source prefixes before abort: %d queued, %d confirmed", enqueued, confirmed)
+		}
+	}()
+	killAt, restore := 36, 45
+	switch p.name {
+	case "checkpoint-smoke":
+		killAt, restore = 3, 4
+	case "checkpoint-cutover":
+		killAt, restore = 84, 220
+	}
+	failures := make(chan error, len(sources)*2)
+	launch := func(peer int, role string, run func() error) {
+		workers.Go(func() {
+			if err := run(); err != nil {
+				failures <- fmt.Errorf("source %d %s: %w", peer, role, err)
+				cancel()
+			}
+		})
+	}
+	for _, src := range sources {
+		src.started = start
+		launch(src.peer, "producer", func() error { return src.produce(ctx, time.Duration(killAt)*time.Second) })
+		launch(src.peer, "observer", func() error { return src.poll(ctx) })
+	}
+	events := map[int]string{restore - 15: "senders_down", restore: "senders_up"}
+	if p.name == "checkpoint-smoke" {
+		events = map[int]string{2: "senders_down", 4: "senders_up"}
+	}
+	if p.name == "checkpoint-cutover" {
+		events = interventions("cutover")
+	}
+	var resumed int
+	for at := range p.seconds {
+		if waitUntil(ctx, start.Add(time.Duration(at)*time.Second)) != nil {
+			break
+		}
+		action := events[at]
+		if action == "" {
+			continue
+		}
+		if d.lab != nil {
+			d.lab.intervene(t, d, senders, action, start)
+			if action == "fence" {
+				d.lab.intervene(t, d, senders, "promote", start)
+			}
+		} else {
+			for _, s := range senders {
+				if action == "senders_down" {
+					s.stop(t, true)
+				} else {
+					s.start(t, d)
+				}
+			}
+		}
+		if at == restore {
+			resumed = int(time.Since(start).Seconds()) + 1
+		}
+	}
+	workers.Wait()
+	close(failures)
+	for err := range failures {
+		t.Error(err)
+	}
+	check(t, ctx.Err())
+	if resumed == 0 {
+		t.Fatal("missing restoration event")
+	}
+	return resumed
+}
+
+func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*checkpointTrace, senders []*loadSender, start time.Time, resumed int) {
+	t.Helper()
+	count := p.seconds * p.rate
+	accepted, complete, reply := make([]time.Duration, count), make([]time.Duration, count), make([]time.Duration, count)
+	answers := make([]string, count)
+	var restarts, timeouts int
+	for _, src := range sources {
+		restarts += src.restarts
+		timeouts += src.timeouts
+		if src.last.Confirmed != int64(src.rows) {
+			t.Fatal("incomplete checkpoint")
+		}
+		check(t, senders[src.peer].box.groupTx(false, func(j journal) error {
+			for n := range src.rows {
+				i := n*participants + src.peer
+				e, err := j.current(uuid(i + 1))
+				if err != nil || e.State != "confirmed" || e.SourceLine != int64(n+1) || e.ReceivedAt == 0 {
+					return errBox
+				}
+				answers[i] = e.Receipt
+				reply[i] = time.UnixMicro(e.ReceivedAt).Sub(src.due(n))
+				accepted[i], complete[i] = src.accepted[n], src.complete[n]
+				if reply[i] < 0 || reply[i] > complete[i]+time.Microsecond || accepted[i] > complete[i] {
+					return errors.New("invalid receipt order")
+				}
+			}
+			return nil
+		}))
+	}
+	if restarts != participants/2 {
+		t.Fatal("missing producer interruption")
+	}
+	checks := checkIndex(t, d.site, answers)
+	when, peak := caughtUp(p, complete, resumed)
+	result := map[string]any{"profile": p.name, "journal": mode, "rate": p.rate, "seconds": p.seconds, "scheduled": count, "checks": checks,
+		"producer_restarts": restarts, "capacity_timeouts": timeouts, "resume_s": resumed, "caught_up_s": when, "peak_prefix_lag": peak,
+		"enqueue_backlog": observedBacklog(p, accepted), "confirmation_backlog": observedBacklog(p, complete),
+		"reply_backlog": observedBacklog(p, reply), "receipt_p99_ms": percentile(reply, .99), "observed_enqueue_p99_ms": percentile(accepted, .99),
+		"observed_confirmation_p99_ms": percentile(complete, .99), "last_15s_p99_ms": percentile(complete[max(0, count-15*p.rate):], .99)}
+	if d.lab != nil {
+		_, replicated, _ := d.lab.change(t, "compare")
+		if replicated != count {
+			t.Fatal("replicated count mismatch")
+		}
+		result["replica_rows"] = replicated
+		result["events"] = d.lab.events
+		result["wal_sync_method"] = d.lab.walSync
+		result["buffer_mb"] = d.lab.bufferMB
+		if p.name == "checkpoint-cutover" {
+			if d.lab.blockedStarts != 4 {
+				t.Fatal("missing old writer restart checks")
+			}
+			for _, k := range []string{"isolated_live_writer", "promotion_veto", "external_fence", "wal", "ack"} {
+				if d.lab.partitionChecks[k] != 1 {
+					t.Fatal("missing partition check", k)
+				}
+			}
+			result["confirmed_before_promotion"] = d.lab.confirmed
+			result["rows_before_promotion"] = d.lab.prePromotion
+			result["blocked_old_writer_starts"] = d.lab.blockedStarts
+		}
+	}
+	if os.Getenv("LOAD_TIMINGS") == "1" {
+		result["attempts"] = phaseSummary(t, senders, start, p.seconds)["post"].(map[string]any)["outcomes"]
+	}
+	report, err := json.Marshal(result)
+	check(t, err)
+	fmt.Printf("CHECKPOINT %s\n", report)
+	if timeouts > 0 {
+		t.Error("producer capacity deadline exceeded before replay")
+	}
+	if p.name != "checkpoint-smoke" && when == 0 {
+		t.Error("source did not catch up during arrivals")
+	}
+}
+
+func TestObservedBacklogCountsIndividualReviews(t *testing.T) {
+	// A later source can be fully confirmed while the first source stalls.
+	p := stage{"checkpoint", 3, 2}
+	reply := []time.Duration{5 * time.Second, time.Second, time.Second, time.Second, time.Second, time.Second}
+	state := observedBacklog(p, reply)
+	if state.Peak != 2 || state.Remaining != 2 || state.DrainMS != 2000 {
+		t.Fatal("counted the blocked global prefix as individual reviews", state)
+	}
+}
