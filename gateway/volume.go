@@ -96,6 +96,19 @@ func (b *outbox) guardQueue(pin []byte) error {
 	return nil
 }
 
+// For a redirected file the kernel identifies the storage behind stdin.
+// For a pipe only the producer can check the backing source.
+func (g *storageGuard) acceptsInput(file *os.File) bool {
+	info, err := file.Stat()
+	if err != nil {
+		return false
+	}
+	if info.Mode()&os.ModeNamedPipe != 0 {
+		return true
+	}
+	return privateInfo(info, false) && !distinctDevices(info, g.reference)
+}
+
 func (b *outbox) storageCurrent() bool {
 	return b.volumes == nil || b.volumes.current() && private(b.volumes.other, true)
 }

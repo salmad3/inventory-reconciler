@@ -103,7 +103,21 @@ func TestIsolatedSourceRestart(t *testing.T) {
 	b, err := createSeparatedBox(dir, binding, true, 16, uuid(999), source)
 	check(t, err)
 	data := sourceLines(t, 1, 2)
-	check(t, feed(t, b, data, io.Discard))
+	ingestFile := func(base string) error {
+		name := filepath.Join(base, "reviews.ndjson")
+		put(t, name, data)
+		file, err := os.Open(name)
+		check(t, err)
+		return b.ingestSource(t.Context(), file, io.Discard, defaultGroupWait, 0, uuid(999))
+	}
+	if err := ingestFile(root); err != errQueuePlacement {
+		t.Fatalf("redirect from the queue volume: %v", err)
+	}
+	reader, writer, err := os.Pipe()
+	check(t, err)
+	check(t, writer.Close())
+	check(t, b.ingestSource(t.Context(), reader, io.Discard, defaultGroupWait, 0, uuid(999)))
+	check(t, ingestFile(source))
 	confirmLine(t, b, 1)
 	check(t, rotateSender(dir, base, pin, routeFor(base, fingerprint(nil))))
 	b, err = openBox(dir)

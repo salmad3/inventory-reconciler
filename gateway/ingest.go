@@ -227,6 +227,9 @@ func (b *outbox) ingest(ctx context.Context, src io.ReadCloser, out io.Writer, w
 
 func (b *outbox) ingestSource(ctx context.Context, src io.ReadCloser, out io.Writer, wait, capacityWait time.Duration, source string) error {
 	defer src.Close()
+	if file, ok := src.(*os.File); ok && b.volumes != nil && !b.volumes.acceptsInput(file) {
+		return errQueuePlacement
+	}
 	if !b.grouped || wait < time.Millisecond || wait > time.Second || capacityWait < 0 || capacityWait > time.Minute {
 		return errBox
 	}
