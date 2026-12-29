@@ -12,6 +12,19 @@ from inventory_core.claims import audit, conflicts
 from inventory_core.reconcile import compare, read_register
 from inventory_core.values import Invalid
 from tests.cases import review
+from tests.sqlite_cache import compare_caches
+
+
+class CacheTrial(TestCase):
+    def test_cache_trial_starts_from_the_same_history(self):
+        rows = list(compare_caches(80, (8, 16)))
+        self.assertEqual([r["records"] for r in rows], [8] * 3 + [16] * 3)
+        for row in rows:
+            self.assertEqual(row["observations"], 80 + row["records"])
+            self.assertIsInstance(row["changed_before_commit"], bool)
+            self.assertGreaterEqual(row["index_ms"], 0)
+            self.assertGreaterEqual(row["commit_ms"], 0)
+        self.assertEqual([r["cache_size"] for r in rows[1:3]], [-16384, -8192])
 
 
 class History(TestCase):
