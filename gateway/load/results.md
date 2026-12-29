@@ -2,6 +2,48 @@
 
 Keep a retained input file until the final audit verifies its digest and every receipt. With a window of four per sender, the combined outboxes held at most 64 pending reviews. In one [delayed rollback run](#delayed-commits), another 928 scheduled reviews waited at their sources. The receiver eventually confirmed all 1,120.
 
+## Missing confirmations
+
+In the [cutover that ended six confirmations short](#cutover-with-retained-inputs), only source 11 timed out. Its last poll showed 898 of 900 reviews queued and 894 consecutive receipts. The producer could have queued two more reviews after that poll. A single missing reply could also hide later receipts. The drill deleted its temporary journals before checking those six IDs against the receiver.
+
+The [recovery test](../recovery_load_test.go) reproduces the same gap with known outcomes. Of six reviews outside the last poll, two already had saved receipts. The receiver had stored a third whose reply the test discarded. A fourth waited in the queue and two remained in the source file. Replaying the files recovered all 96 receipts in the test. The original six remain unverified.
+
+In separate tests of the [shutdown audit](README.md#after-a-drain-timeout), a local test override stopped the eight-second smoke drill at 6.5 seconds. Both runs failed their deadlines and recovered all 384 receipts on replay. The PostgreSQL replica matched. An earlier PostgreSQL attempt timed out during setup, before any submissions.
+
+| Receiver | Last poll | Saved receipts at shutdown | Stored without a saved reply | Queued only | Source only |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SQLite | 270 | 292 | 5 | 1 | 86 |
+| PostgreSQL | 266 | 290 | 3 | 3 | 88 |
+
+## Recovery under competing writes
+
+Two [PostgreSQL cutovers](README.md#recovery-during-sustained-arrivals) ran together for five minutes. Two SQLite workloads started 75 seconds later and ran for 150 seconds at the same rate of 48 reviews per second. All 43,200 receipts matched the inputs, and both surviving PostgreSQL replicas matched their primaries. Only SQLite on separate filesystems met the [recovery target](README.md#reading-the-checkpoint-report).
+
+| Receiver and placement | Receipts verified | HTTP 429 | HTTP 503 | No status | Confirmation p99 | Extra time after arrivals |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| PostgreSQL, one filesystem | 14,400 | 463 | 28 | 157 | 130.44 s | 87.22 s |
+| PostgreSQL, separate filesystems | 14,400 | 325 | 17 | 151 | 100.26 s | 64.80 s |
+| SQLite, one filesystem | 7,200 | 555 | 88 | 0 | Incomplete | Exceeded 120 s |
+| SQLite, separate filesystems | 7,200 | 31 | 0 | 0 | 17.98 s | 1.11 s |
+
+The HTTP columns count sender attempts through the original drain. A review can take several attempts. On shared SQLite the gateway logged 87 worker timeouts and one queue timeout. At shutdown the journals held 2,641 receipts, 40 more than the last polls showed. Another 64 reviews waited in queues and 4,495 remained at the sources. Restarting delivery and verifying all 7,200 receipts took 57.79 seconds after the shutdown audit.
+
+At the peak on shared PostgreSQL, the observer had yet to see 5,327 scheduled reviews enter the queues. Even setting aside the slowest 144 reviews, the remaining 5,183 span at least 5,182 arrival intervals. At 48 arrivals per second, that puts [a lower bound](../tail_test.go) of 107.96 seconds on observed enqueue p99. The measured value was 129.12 seconds. The outboxes could hold only 64 pending reviews across all senders.
+
+From second 115 until the replay pause at 180, the shared PostgreSQL writer averaged 55 ms per log sync. The writer on separate filesystems averaged 111 ms. The standby reported flushed data awaiting replay in 618 of 1,148 samples on shared storage and 196 of 1,147 on separate filesystems.
+
+The sender journals used APFS on one Mac. The separate layout put the input and each database node on individual journaled HFS+ images on the same SSD. PostgreSQL 18.7 used 128 MiB of shared buffers per node and `fsync_writethrough`. SQLite reused a rollback journal. Independent drives remain untested.
+
+### HTTP 503 during failover
+
+In the [earlier run with 11 HTTP 503 responses](#cutover-with-retained-inputs), all 14,400 receipts matched. The report lacked gateway reasons. A repeat with [five-second intervals](README.md#read-the-timing-report) recorded 16 connection failures in the interval when the drill isolated the writer and two failed standby checks when it paused replay. The gateways also logged 16 cancellations when the drill killed the senders. The clients recorded no 503s in that interval.
+
+With the [standby recheck](../README.md#start-the-service) enabled, the shared PostgreSQL gateways logged 16 connection failures around isolation, four canceled statements just before the replay pause and eight worker timeouts around its release. The other pair logged 14 connection failures around isolation and two more plus a failed standby check during the pause. Sender counts matched in each interval.
+
+Without competing drills, the separate layout verified all 14,400 receipts. The gateways deferred four standby lookups and senders saw no HTTP 503s during the replay pause. All 14 came in the interval when the writer lost connectivity. Eight connection failures occurred during read-only lookups. For the other six, the logs could not rule out a write. The sender retried with the original IDs and bytes.
+
+Senders also recorded 51 HTTP 429s and 152 attempts without an HTTP status. The observer met the recovery target at second 238. Confirmation p99 was 13.27 seconds overall and 1.70 seconds for the final 15 seconds of arrivals. Individual runs vary too much to estimate how many refusals the recheck prevented.
+
 ## Checkpoint cost
 
 Use [incremental polling](../README.md#resume-a-retained-source) to follow deliveries. Each call verifies the previous receipt and reads up to 128 more lines. A blocked line stops progress for that file. Keep the full scan for restarts and the final check.

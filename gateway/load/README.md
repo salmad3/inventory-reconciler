@@ -94,6 +94,21 @@ The `CHECKPOINT` line measures time from scheduled arrival. `receipt_p99_ms` end
 
 For the long runs, each sample must cover every review older than five seconds for 15 consecutive seconds after service returns. The final 15 samples must also pass. `caught_up_s` gives the end of the first qualifying interval, or zero on failure. This test threshold distinguishes [recovery under load](results.md#source-checkpoints) from an eventual drain. The short smoke test checks correctness only.
 
+### After a drain timeout
+
+If the queues still need work 120 seconds after arrivals end, the drill fails. It stops the clients and gateways, then checks the original files, sender journals and receiver records. The `INTERRUPTED` report describes the state **after shutdown**. A write can finish between the last poll and shutdown.
+
+Compare `before.observed_confirmations` from the last polls with `before.acknowledged`, which includes every saved receipt that matched the receiver. The rows below account for the whole input.
+
+| Field in `before` | Evidence at shutdown |
+| --- | --- |
+| `acknowledged` | The journal and receiver agree on the receipt, even if an earlier gap hid it from the poll. |
+| `uncertain_commit` | The receiver stored the review. The sender has no saved receipt. |
+| `uncommitted` | The sender queued the review. The receiver has no matching row. |
+| `source_only` | The review remains in the input file alone. |
+
+The drill checks each queued ID and payload digest against the original file before replaying it from the first byte. After allowing up to 240 seconds for delivery, the drill checks the journals, receiver and any replica again. A `RECOVERED` line records a successful audit. The original timeout still fails the test.
+
 ## Producer restarts
 
 Run the [producer drill](../producer_load_test.go) with the receiver settings you intend to use. Each invocation creates its own empty store.
@@ -167,6 +182,9 @@ The receipt clock starts at scheduled arrival and stops when the sender validate
 | `outage.slowest` | Mean time in each phase for the same slowest 1% of reviews, including any that started before isolation. |
 | `outage.p99_ms` | Time from the start of promotion to a verified reply for reviews due during isolation, at the 99th percentile for that subset. |
 | `sender_timings.post.outcomes` | Completed sender attempts, including 503s, 429s and attempts with no HTTP status. An interrupted process can lose its last timing sample. |
+| `sender_timings.post.outcomes_5s` | Sender attempts by completion time, including the drain. The keys give the start of each five-second interval in seconds. |
+| `refusals_5s` | Reasons the gateways logged a 429 or 503 in each interval. A disconnected sender can miss the response. The windows cannot pair individual attempts. |
+| `standby_deferrals` | Requests that returned to the storage check after a read-only standby lookup failed. These can still succeed. |
 | `diagnostics` and `probe_checks` | Gateway failure causes and internal transaction retries by gateway, followed by separate totals for read-only checks. |
 
 Use `outage.slowest` to locate a delay. Subtracting two percentiles can mix different reviews. Check [which receipts survived promotion](results.md#failover) before comparing latency.

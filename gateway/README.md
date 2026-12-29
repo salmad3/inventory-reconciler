@@ -164,7 +164,9 @@ If a worker reports a database connection failure, startup, shutdown or a failed
 
 Waiting requests keep their slots. The gateway allows 3.5 seconds for storage recovery by default, measured from the start of admission. Set `-storage-wait` to a positive duration up to nine seconds. Admission, recovery and delivery share a 13-second deadline. A request that spends nine seconds waiting has at most four seconds left for the worker.
 
-After a wait, the gateway rechecks the certificate and grant. An expired storage wait returns HTTP 503 before the worker receives the review. A full admission queue still returns HTTP 429. A gateway restart can interrupt a waiting caller without a reply. Compare all three outcomes when [testing a longer wait](load/results.md#failover).
+With grouped writes, a worker can fail its first read-only standby check before it asks for permission to write. In that case the gateway can wait for recovery and repeat the lookup once. The request keeps its slot and original deadlines. A request that already waited gets no second wait. The gateway leaves connection failures and uncertain writes to the sender, which retries with the same ID and bytes.
+
+After a wait, the gateway rechecks the certificate and grant. An expired storage wait returns HTTP 503. A full admission queue still returns HTTP 429. A gateway restart can interrupt a waiting caller without a reply. Compare all three outcomes when [testing a longer wait](load/results.md#failover).
 
 The listener accepts a loopback or private IP literal. Restrict routing and firewall access to approved networks. Terminate TLS at the gateway so it sees the actual client certificate. The service uses HTTP/2 and TLS 1.3. It rechecks the client chain and enrollment on each stream. The [Go TLS configuration](https://pkg.go.dev/crypto/tls#Config) and [request checks](server.go) define the authentication boundary.
 
@@ -368,6 +370,8 @@ private/gateway outbox checkpoint -dir "$queue" -advance
 ```
 
 Each call checks the previous boundary receipt at `checked_after`, then examines up to 128 more lines. It saves progress through consecutive receipts and stops at the first gap. If `page_full` is true, poll again to examine the next page. A false value can also mean a review is still pending. Older source queues support only the full check.
+
+If progress stops, check the first line after `confirmed_through`. If it falls beyond `enqueued_through`, check the producer and resume from the original file. Otherwise, use [`outbox show`](#queue-a-review-for-durable-delivery) with that line’s message ID. A missing reply can leave the review pending even after the receiver saved it.
 
 **Before releasing a file**, run `outbox checkpoint` without `-advance`. Verify both positions equal the file’s line count, compare its byte count and SHA-256 digest and retain the receipts. The full check can detect damage behind the polling position. It reads the whole journal under lock, as does a producer restart. Split long imports into files with separate queues and source IDs.
 
