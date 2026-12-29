@@ -318,9 +318,27 @@ class Lab:
         ) as child:
             try:
                 code = child.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
                 with suppress(ProcessLookupError):
                     os.killpg(child.pid, signal.SIGKILL)
+                # Reap the leader, then let any in-flight writes in its
+                # bootstrap helpers finish before removing the scratch tree.
+                child.wait()
+                end = time.monotonic() + 5
+                while True:
+                    try:
+                        os.killpg(child.pid, 0)
+                    except ProcessLookupError:
+                        break
+                    except PermissionError:
+                        # macOS can still report a dying group without
+                        # signalable members. Require it to disappear.
+                        pass
+                    if time.monotonic() >= end:
+                        raise TimeoutError(
+                            "initdb helpers still running after kill"
+                        ) from exc
+                    time.sleep(0.05)
                 raise
             if code:
                 raise subprocess.CalledProcessError(code, command)

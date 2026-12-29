@@ -143,11 +143,21 @@ class Bootstrap(TestCase):
                 patch("tests.cluster.os.killpg") as stop,
             ):
                 child = spawn.return_value.__enter__.return_value
-                child.wait.side_effect = subprocess.TimeoutExpired("initdb", 35)
+                child.wait.side_effect = [subprocess.TimeoutExpired("initdb", 35), -9]
+                stop.side_effect = [None, PermissionError(), None, ProcessLookupError()]
                 with self.assertRaises(subprocess.TimeoutExpired):
                     Lab.initialize([root / "initdb"], root, 35)
                 self.assertTrue(spawn.call_args.kwargs["start_new_session"])
-                stop.assert_called_once_with(child.pid, signal.SIGKILL)
+                self.assertEqual(
+                    [args for args, _ in stop.call_args_list],
+                    [
+                        (child.pid, signal.SIGKILL),
+                        (child.pid, 0),
+                        (child.pid, 0),
+                        (child.pid, 0),
+                    ],
+                )
+                self.assertEqual(child.wait.call_count, 2)
 
 
 class Topology(TestCase):
