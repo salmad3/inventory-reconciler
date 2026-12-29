@@ -119,7 +119,7 @@ func (d *service) start(t *testing.T) {
 	s := d.site
 	cmd := exec.CommandContext(t.Context(), d.binary, "serve", "-identity", s.serverDir,
 		"-listen", d.addr, "-state", s.state, "-python", s.g.backend.python)
-	if d.lab == nil && (d.storage.volume == "writer" || d.storage.volume == "all") {
+	if d.lab == nil && (d.storage.volume == "writer" || d.storage.volume == "all" || d.storage.volume == "isolated") {
 		cmd.Args = append(cmd.Args, "-separate-from", d.storage.source)
 	}
 	cmd.Env = []string{"GOMAXPROCS=4"}

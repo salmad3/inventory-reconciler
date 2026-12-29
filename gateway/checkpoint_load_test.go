@@ -342,9 +342,16 @@ func (d *service) measureCheckpoints(t *testing.T, p stage, ids []string, messag
 	senders := make([]*loadSender, len(ids))
 	for i, dir := range ids {
 		src := sources[i]
-		check(t, src.command(t.Context(), "init", "-source-id", src.source, "-grouped", "-identity", dir, "-to", "https://"+d.addr).Run())
+		init := src.command(t.Context(), "init", "-source-id", src.source, "-grouped", "-identity", dir, "-to", "https://"+d.addr)
+		if d.storage.volume == "isolated" {
+			init.Args = append(init.Args, "-separate-from", d.storage.source)
+		}
+		check(t, init.Run())
 		box, err := openBox(src.queue)
 		check(t, err)
+		if d.storage.volume == "isolated" && (box.volumes == nil || !box.storageCurrent()) {
+			t.Fatal("missing queue placement guard")
+		}
 		s := &loadSender{dir: dir, box: box}
 		if d.lab != nil {
 			s.addresses = d.addr + "," + d.lab.other.addr
@@ -489,7 +496,7 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 	checks := checkIndex(t, d.site, answers)
 	when, peak := caughtUp(p, complete, resumed)
 	result := map[string]any{"profile": p.name, "journal": mode, "rate": p.rate, "seconds": p.seconds, "scheduled": count, "checks": checks,
-		"producer_restarts": restarts, "capacity_timeouts": timeouts, "resume_s": resumed, "caught_up_s": when, "peak_prefix_lag": peak,
+		"alternate_volume": d.storage.volume, "producer_restarts": restarts, "capacity_timeouts": timeouts, "resume_s": resumed, "caught_up_s": when, "peak_prefix_lag": peak,
 		"enqueue_backlog": observedBacklog(p, accepted), "confirmation_backlog": observedBacklog(p, complete),
 		"reply_backlog": observedBacklog(p, reply), "receipt_p99_ms": percentile(reply, .99), "observed_enqueue_p99_ms": percentile(accepted, .99),
 		"observed_confirmation_p99_ms": percentile(complete, .99), "last_15s_p99_ms": percentile(complete[max(0, count-15*p.rate):], .99)}

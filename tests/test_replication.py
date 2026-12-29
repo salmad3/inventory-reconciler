@@ -508,6 +508,25 @@ class Streaming(TestCase):
             self.assertEqual(lab.storage, {})
             self.assertEqual(list(Path(parent).iterdir()), [other])
 
+    def test_isolated_drill_rejects_reused_database_storage(self):
+        with TemporaryDirectory() as parent, ExitStack() as stack:
+            lab = Lab(Path(parent))
+            lab.root = Mock()
+            lab.root.stat.return_value.st_dev = -1
+            with (
+                patch.dict(
+                    os.environ,
+                    LAB_STORAGE="isolated",
+                    LAB_STORAGE_ROOT=parent,
+                    LAB_STANDBY_ROOT=parent,
+                    LAB_CASCADE_ROOT=parent,
+                ),
+                self.assertRaisesRegex(ValueError, "separate filesystem"),
+            ):
+                lab.redirect(stack)
+            self.assertEqual(lab.storage, {})
+            self.assertEqual(list(Path(parent).iterdir()), [])
+
     def test_staging_rejects_a_shared_filesystem(self):
         with TemporaryDirectory() as parent, ExitStack() as stack:
             lab = Lab(Path(parent))

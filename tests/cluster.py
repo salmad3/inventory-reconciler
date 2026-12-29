@@ -276,12 +276,15 @@ class Lab:
             "all": NODES,
             "split": ("alpha",),
             "split-all": ("alpha",),
+            "isolated": ("alpha",),
         }.get(mode)
         if nodes is None:
             raise ValueError("unknown storage selection")
         roots = [(Path(os.environ["LAB_STORAGE_ROOT"]), nodes)]
-        if mode in ("split", "split-all"):
+        if mode in ("split", "split-all", "isolated"):
             roots.append((Path(os.environ["LAB_STANDBY_ROOT"]), ("bravo",)))
+        if mode == "isolated":
+            roots.append((Path(os.environ["LAB_CASCADE_ROOT"]), ("charlie",)))
         # Validate all destinations before creating any node.
         devices = {self.root.stat().st_dev}
         for base, _ in roots:

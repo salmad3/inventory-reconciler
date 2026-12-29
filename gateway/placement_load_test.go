@@ -17,6 +17,11 @@ func TestLoadStoragePlacement(t *testing.T) {
 		{"senders", "durable-faults", "wal", false, true, true},
 		{"all", "producers", "delete", true, true, true},
 		{"all", "checkpoint", "persist", true, true, true},
+		{"isolated", "checkpoint", "persist", true, true, true},
+		{"isolated", "checkpoint", "replicated", false, true, true},
+		{"isolated", "checkpoint-cutover", "replicated", false, true, true},
+		{"isolated", "checkpoint", "postgres", false, false, false},
+		{"isolated", "producers", "persist", false, false, false},
 		{"split-all", "checkpoint-cutover", "replicated", false, true, true},
 		{"candidate", "pressure", "replicated", false, false, true},
 		{"pair", "cutover", "replicated", false, false, true},
@@ -64,6 +69,10 @@ func placement(mode, profile, journal string) (writer, senders bool, err error) 
 		switch mode {
 		case "bootstrap", "writer", "candidate", "pair", "followers", "database", "split":
 			return false, false, nil
+		case "isolated":
+			if checkpointProfile(profile) {
+				return false, true, nil
+			}
 		case "senders", "all", "split-all":
 			return false, true, nil
 		}
@@ -71,6 +80,8 @@ func placement(mode, profile, journal string) (writer, senders bool, err error) 
 	hasQueues := checkpointProfile(profile) || profile == "outbox" || profile == "durable-faults" || profile == "contention" || profile == "producers"
 	sqlite := journal == "" || journal == "delete" || journal == "persist" || journal == "wal"
 	switch {
+	case mode == "isolated" && sqlite && checkpointProfile(profile):
+		return true, true, nil
 	case mode == "writer" && sqlite:
 		return true, false, nil
 	case mode == "senders" && hasQueues:
@@ -105,6 +116,7 @@ type loadStorage struct{ writer, senders, source, volume string }
 func loadPaths(t *testing.T, profile string) loadStorage {
 	t.Helper()
 	paths := loadStorage{writer: t.TempDir(), senders: t.TempDir(), source: t.TempDir(), volume: "default"}
+	check(t, os.Chmod(paths.source, 0700))
 	mode := os.Getenv("LAB_STORAGE")
 	if mode == "" {
 		return paths
@@ -113,30 +125,37 @@ func loadPaths(t *testing.T, profile string) loadStorage {
 	check(t, err)
 	alt := os.Getenv("LAB_STORAGE_ROOT")
 	check(t, checkVolume(paths.source, alt))
-	if mode == "split" || mode == "split-all" {
-		standby := os.Getenv("LAB_STANDBY_ROOT")
-		check(t, checkVolume(paths.source, standby))
-		check(t, checkVolume(alt, standby))
-		if senders {
-			queues := os.Getenv("LAB_SENDER_ROOT")
-			for _, root := range []string{paths.source, alt, standby} {
-				check(t, checkVolume(root, queues))
-			}
-			alt = queues
+	roots := []string{paths.source, alt}
+	requireRoot := func(name string) string {
+		dir := os.Getenv(name)
+		for _, other := range roots {
+			check(t, checkVolume(other, dir))
+		}
+		roots = append(roots, dir)
+		return dir
+	}
+	if mode == "split" || mode == "split-all" || mode == "isolated" && !writer {
+		requireRoot("LAB_STANDBY_ROOT")
+		if mode == "isolated" {
+			requireRoot("LAB_CASCADE_ROOT")
 		}
 	}
+	senderRoot := alt
+	if mode == "split-all" || mode == "isolated" {
+		senderRoot = requireRoot("LAB_SENDER_ROOT")
+	}
 	paths.volume = mode
-	fresh := func(prefix string) string {
-		dir, err := os.MkdirTemp(alt, prefix)
+	fresh := func(root, prefix string) string {
+		dir, err := os.MkdirTemp(root, prefix)
 		check(t, err)
 		t.Cleanup(func() { check(t, os.RemoveAll(dir)) })
 		return dir
 	}
 	if writer {
-		paths.writer = fresh("inv-receiver-")
+		paths.writer = fresh(alt, "inv-receiver-")
 	}
 	if senders {
-		paths.senders = fresh("inv-outbox-")
+		paths.senders = fresh(senderRoot, "inv-outbox-")
 	}
 	return paths
 }
