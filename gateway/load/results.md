@@ -1,10 +1,68 @@
 # Delivery under contention
 
-Keep each review at its source until the sender confirms a durable enqueue. With a window of four per sender, the combined outboxes held at most 64 pending reviews. In one [delayed rollback run](#delayed-commits), another 928 scheduled reviews waited at their sources. The receiver eventually confirmed all 1,120.
+Keep a retained input file until the final audit verifies its digest and every receipt. With a window of four per sender, the combined outboxes held at most 64 pending reviews. In one [delayed rollback run](#delayed-commits), another 928 scheduled reviews waited at their sources. The receiver eventually confirmed all 1,120.
+
+## Checkpoint cost
+
+Use [incremental polling](../README.md#resume-a-retained-source) to follow deliveries. Each call verifies the previous receipt and reads up to 128 more lines. A blocked line stops progress for that file. Keep the full scan for restarts and the final check.
+
+| Saved receipts | Previous full scan | Current full scan | Idle poll | Bytes allocated per idle poll |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 4.00 ms | 4.34 ms | 3.98 ms | 6,187 |
+| 16,384 | 42.80 ms | 44.83 ms | 4.97 ms | 6,321 |
+
+At 16,384 receipts, checking and saving a full page took 9.19 ms and allocated 173,558 bytes per call. The complete audit now also verifies the line index. Its allocations rose from 7,762,219 to 8,018,664 bytes per call.
+
+Each figure is the median of three runs of five calls on an Apple M3 Max with Go 1.27.4. The [benchmarks](../advance_test.go) include locking, opening the journal and syncing it. They exclude process startup and fixture creation. The earlier full scan used the same receipt data at commit `a5b5b85`.
+
+```sh
+GOMAXPROCS=4 go test -C gateway -run '^$' -bench '^BenchmarkCheckpoint' -benchtime=5x -count=3 .
+```
+
+## Storage under load
+
+Two [replicated runs](README.md#separate-storage) started together on one Mac with PostgreSQL 18.7, 128 MiB of shared buffers per node and `fsync_writethrough`. Each scheduled 7,200 reviews over 150 seconds, stopped consumers for 15 seconds and killed eight producers. Both verified every receipt against the receiver and replica after arrivals stopped. Neither met the [recovery target](README.md#reading-the-checkpoint-report).
+
+Times start when each review was due. Reply time ends when the sender validates the HTTP response. Confirmation includes the wait for earlier receipts and the next checkpoint poll.
+
+| PostgreSQL placement | Reply p99 | Confirmation p99 | Unconfirmed at 150 s | Extra time to confirm |
+| --- | ---: | ---: | ---: | ---: |
+| One filesystem | 80.24 s | 81.17 s | 2,484 | 68.22 s |
+| Separate filesystems | 44.65 s | 45.43 s | 1,918 | 40.25 s |
+
+At 150 seconds, 2,425 reviews on shared storage and 1,858 on separate filesystems still lacked a visible enqueue. Each run allowed 64 pending reviews across all queues. The shared run recorded 50 HTTP 429 responses and 20 HTTP 503 responses. The separate run recorded neither. No producer exhausted its capacity budget in these runs.
+
+The queues used native APFS. The separate run put the retained files and each database node on their own journaled HFS+ disk images. Both ran alongside a cutover and other setup work. Every filesystem shared one SSD. The results cannot establish the benefit of independent drives.
+
+PostgreSQL reported an average of 28 ms per log sync on shared storage and 68 ms on separate filesystems during arrivals. In 2,757 samples per run, the standby reported flushing data ahead of replay 1,242 times on shared storage and 407 times on separate filesystems. A faster local sync alone did not predict faster confirmation.
+
+### SQLite recovery
+
+Two SQLite runs used the same arrival schedule and a persistent rollback journal. They overlapped with the cutover drills below. Both missed the scheduled start on the first attempt during setup. On the repeat, the run with separate filesystems met the recovery target at second 112 and verified all 7,200 reviews. Observed confirmation p99 was 19.47 seconds overall and 3.66 seconds for the last 15 seconds of arrivals.
+
+The shared run reached its 270-second deadline. The last polls covered 2,595 enqueues and 2,461 consecutive confirmations. Later receipts can sit behind a gap. These partial observations cannot establish a loss count.
+
+### Cutover with retained inputs
+
+Each [cutover](README.md#recovery-during-sustained-arrivals) scheduled 14,400 reviews over five minutes. Under competing disk traffic, all three runs exhausted the extra 120 seconds. The table shows the last observed positions across the 16 files. None reached the final audit.
+
+| Placement | Enqueued | Confirmed | Unverified |
+| --- | ---: | ---: | ---: |
+| Journals and database nodes on separate images, inputs on APFS | 4,333 | 4,283 | 10,117 |
+| All on APFS | 12,097 | 12,037 | 2,363 |
+| Journals on APFS, inputs and nodes on separate images | 14,398 | 14,394 | 6 |
+
+The first drill overlapped with the replicated runs above. The last two ran together. During those runs, four database tests exceeded the 35-second initialization budget. A separate promotion exceeded its 25-second limit. After the load stopped, the database suite passed with the original deadlines.
+
+Repeating the last layout without the competing drills verified all 14,400 receipts against the surviving pair. The candidate held all 4,920 receipts confirmed before promotion. The fence blocked four attempts to restart the old writer. Senders recorded 136 HTTP 429 responses, 11 HTTP 503 responses and 161 retryable attempts without an HTTP status. No producer exhausted its capacity budget.
+
+The last gateway restarted at second 220. At second 247 the observer completed its first 15 consecutive checks within five seconds of the arrival schedule. Reply p99 was 11.84 seconds. Confirmation p99 was 12.89 seconds overall and 1.74 seconds for the final 15 seconds of arrivals. The last 49 confirmations took another 0.96 seconds after arrivals stopped.
+
+After a clean unmount, the queue refused to open with the source offline. Once both filesystems remounted, the sender verified the first receipt and resumed at the second line. Power loss and independent drive failures remain untested.
 
 ## Source checkpoints
 
-In the [150-second drill](README.md#recovery-during-sustained-arrivals), the driver discarded every producer’s output and restarted eight producers during a 15-second consumer outage. Each run scheduled 48 reviews per second. The observer checked each queue about once per second. Its confirmation time includes the wait for earlier receipts in that file and the cost of checking the journal.
+The following runs used full scans for every poll. In the [150-second drill](README.md#recovery-during-sustained-arrivals), the driver discarded every producer’s output and restarted eight producers during a 15-second consumer outage. Each run scheduled 48 reviews per second. The observer checked each queue about once per second. Its confirmation time includes the wait for earlier receipts in that file and the cost of checking the journal.
 
 | Receiver and load | Reply p99 | Confirmation p99 | Unconfirmed at 150 s | Drain time | Recovery |
 | --- | ---: | ---: | ---: | ---: | --- |
