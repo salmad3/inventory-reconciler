@@ -206,3 +206,13 @@ func BenchmarkCheckpointPoll(b *testing.B) {
 		})
 	}
 }
+
+func TestAuditRejectsExtraLineKeys(t *testing.T) {
+	b := receiptHistory(t, 2)
+	check(t, b.groupTx(true, func(j journal) error {
+		return j.lines.Put(lineKey(0), []byte(uuid(2)))
+	}))
+	if _, err := b.checkpoint(); err == nil {
+		t.Fatal("accepted a line outside the recorded prefix")
+	}
+}

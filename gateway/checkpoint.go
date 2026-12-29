@@ -103,8 +103,16 @@ func (b *outbox) checkpoint() (sourceStatus, error) {
 			if err != nil || through > status.Confirmed {
 				return errBox
 			}
-			last, _ := j.lines.Cursor().Last()
-			if mark.Lines == 0 && last != nil || mark.Lines != 0 && !bytes.Equal(last, lineKey(mark.Lines)) {
+			// The forward lookups above cannot see extra index entries.
+			cursor := j.lines.Cursor()
+			var line int64
+			for key, _ := cursor.First(); key != nil; key, _ = cursor.Next() {
+				line++
+				if !bytes.Equal(key, lineKey(line)) {
+					return errBox
+				}
+			}
+			if line != mark.Lines {
 				return errBox
 			}
 		}
