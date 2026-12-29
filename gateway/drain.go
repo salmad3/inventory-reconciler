@@ -428,6 +428,7 @@ func runOutbox(ctx context.Context, args []string) error {
 			fs.IntVar(&startRate, "start-rate", 0, "initial attempts per second for adaptive pacing (zero for fixed)")
 			fs.IntVar(&rate, "rate", 20, "maximum attempts per second")
 			fs.BoolVar(&watch, "watch", false, "continue until stopped")
+			fs.BoolVar(&advance, "advance", false, "advance the indexed source checkpoint with saved receipts")
 			fs.BoolVar(&timings, "timings", false, "emit private operation timings to stderr")
 		}
 	case "ingest":
@@ -476,6 +477,11 @@ func runOutbox(ctx context.Context, args []string) error {
 		}
 		if b.active != route {
 			return errBound
+		}
+		if advance {
+			if err := b.enableReceiptCheckpoint(); err != nil {
+				return err
+			}
 		}
 		pace, err := newPace(startRate, rate)
 		if err != nil {

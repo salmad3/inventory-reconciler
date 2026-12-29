@@ -29,7 +29,7 @@ type outbox struct {
 	placement                         []byte
 	grouped, tracked                  bool
 	limit                             int
-	windowed                          bool
+	windowed, receiptCheckpoint       bool
 }
 
 type entry struct {

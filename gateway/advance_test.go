@@ -157,6 +157,9 @@ func TestLegacySourceStillSupportsFullAudit(t *testing.T) {
 	if _, err := b.advanceCheckpoint(); err == nil {
 		t.Fatal("legacy queue lacks a line index")
 	}
+	if b.enableReceiptCheckpoint() == nil {
+		t.Fatal("allowed legacy checkpoint writer")
+	}
 }
 
 func TestAdvanceStopsBeforeCorruptNextPage(t *testing.T) {
@@ -241,5 +244,74 @@ func BenchmarkCheckpointAdvance(b *testing.B) {
 			b.Fatalf("invalid page after line %d: %v", after, err)
 		}
 		after = page.Confirmed
+	}
+}
+
+func TestReceiptCarriesCheckpoint(t *testing.T) {
+	b := sourceBox(t, 4)
+	check(t, b.enableReceiptCheckpoint())
+	data := sourceLines(t, 1, 2, 3)
+	check(t, feed(t, b, data, io.Discard))
+	confirmLine(t, b, 2)
+	confirmLine(t, b, 3)
+	check(t, b.groupTx(false, func(j journal) error {
+		mark, err := j.prefix()
+		if err != nil {
+			return err
+		}
+		if n, err := j.checked(mark); err != nil || n != 0 {
+			return errBox
+		}
+		return nil
+	}))
+	before := journalVersion(t, b)
+	confirmLine(t, b, 1)
+	reopened, err := openBox(b.root)
+	check(t, err)
+	page, err := reopened.advanceCheckpoint()
+	check(t, err)
+	if page.After != 3 || page.Confirmed != 3 {
+		t.Fatal("receipt write left a second checkpoint commit", page)
+	}
+	if journalVersion(t, reopened) != before+1 {
+		t.Fatal("extra journal write")
+	}
+	expectCursor(t, reopened, data, 3)
+}
+
+func journalVersion(t *testing.T, b *outbox) int {
+	t.Helper()
+	var version int
+	check(t, b.groupTx(false, func(j journal) error {
+		version = j.meta.Tx().ID()
+		return nil
+	}))
+	return version
+}
+
+func TestReceiptCheckpointFailsClosed(t *testing.T) {
+	b := sourceBox(t, 4)
+	check(t, feed(t, b, sourceLines(t, 1, 2), io.Discard))
+	check(t, b.enableReceiptCheckpoint())
+	confirmLine(t, b, 1)
+	e, err := b.get(uuid(2), false)
+	check(t, err)
+	check(t, b.groupTx(true, func(j journal) error {
+		return j.meta.Put([]byte("checked"), []byte("damaged"))
+	}))
+	if b.finish(e, attempt{code: 201, ack: acknowledgment{e.ID, e.Digest}}) == nil {
+		t.Fatal("saved a receipt past a corrupt anchor")
+	}
+	after, err := b.get(e.ID, false)
+	check(t, err)
+	if after.State != "pending" || after.Attempts != 0 {
+		t.Fatal("partial receipt committed")
+	}
+	if b.enableReceiptCheckpoint() == nil {
+		t.Fatal("ignored damaged anchor at startup")
+	}
+	plain := groupedBox(t, fingerprint([]byte("plain")))
+	if plain.enableReceiptCheckpoint() == nil {
+		t.Fatal("allowed untracked queue")
 	}
 }

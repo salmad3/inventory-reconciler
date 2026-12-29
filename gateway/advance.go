@@ -7,8 +7,8 @@ import (
 	"errors"
 )
 
-// Only a checkpoint reader advances this position. Writers and consumers
-// commit the source line mapping and the receipt, respectively.
+// Indexed queues let the consumer and the checkpoint reader share one
+// verified prefix. Either writer must validate the last saved receipt.
 const checkpointPage = 128
 const indexedNamespace = "/source-lines-v1"
 
@@ -73,38 +73,68 @@ type checkpointPageResult struct {
 	More  bool  `json:"page_full"`
 }
 
+func (j journal) checkpointStart() (checkpointPageResult, error) {
+	if j.lines == nil {
+		return checkpointPageResult{}, errors.New("bounded polling requires a new indexed source queue. Use checkpoint without -advance for this queue")
+	}
+	mark, err := j.prefix()
+	if err != nil {
+		return checkpointPageResult{}, err
+	}
+	after, err := j.checked(mark)
+	if err != nil {
+		return checkpointPageResult{}, err
+	}
+	return checkpointPageResult{sourceStatus: sourceStatus{mark, after}, After: after}, nil
+}
+
+func (b *outbox) enableReceiptCheckpoint() error {
+	if !b.tracked {
+		return errSource
+	}
+	err := b.groupTx(false, func(j journal) error {
+		_, err := j.checkpointStart()
+		return err
+	})
+	b.receiptCheckpoint = err == nil
+	return err
+}
+
+// No progress means a poll can roll back its empty write. A consumer
+// must still commit any outcomes it saved behind a gap.
+func (j journal) advancePage() (checkpointPageResult, error) {
+	result, err := j.checkpointStart()
+	if err != nil {
+		return checkpointPageResult{}, err
+	}
+	var last entry
+	for result.Confirmed < result.Lines && result.Confirmed-result.After < checkpointPage {
+		e, err := j.atLine(result.Confirmed + 1)
+		if err != nil {
+			return checkpointPageResult{}, err
+		}
+		if e.State != "confirmed" {
+			break
+		}
+		last = e
+		result.Confirmed++
+	}
+	if result.Confirmed == result.After {
+		return result, nil
+	}
+	result.More = result.Confirmed < result.Lines && result.Confirmed-result.After == checkpointPage
+	return result, j.meta.Put([]byte("checked"), j.seal(result.Source, last))
+}
+
 func (b *outbox) advanceCheckpoint() (checkpointPageResult, error) {
 	var result checkpointPageResult
 	err := b.groupTx(true, func(j journal) error {
-		if j.lines == nil {
-			return errors.New("bounded polling requires a new indexed source queue. Use checkpoint without -advance for this queue")
-		}
-		mark, err := j.prefix()
-		if err != nil {
-			return err
-		}
-		after, err := j.checked(mark)
-		if err != nil {
-			return err
-		}
-		result = checkpointPageResult{sourceStatus: sourceStatus{mark, after}, After: after}
-		var last entry
-		for result.Confirmed < mark.Lines && result.Confirmed-after < checkpointPage {
-			e, err := j.atLine(result.Confirmed + 1)
-			if err != nil {
-				return err
-			}
-			if e.State != "confirmed" {
-				break
-			}
-			last = e
-			result.Confirmed++
-		}
-		if result.Confirmed == after {
+		var err error
+		result, err = j.advancePage()
+		if err == nil && result.Confirmed == result.After {
 			return errReplayOnly
 		}
-		result.More = result.Confirmed < mark.Lines && result.Confirmed-after == checkpointPage
-		return j.meta.Put([]byte("checked"), j.seal(mark.Source, last))
+		return err
 	})
 	if err != nil {
 		return checkpointPageResult{}, err

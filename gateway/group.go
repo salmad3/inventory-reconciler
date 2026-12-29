@@ -384,6 +384,7 @@ func (b *outbox) commitOutcomes(results []outcome) (bool, error) {
 	}
 	var more bool
 	err := b.groupTx(true, func(j journal) error {
+		var confirmed bool
 		for _, r := range results {
 			e, err := j.current(r.before.ID)
 			if err != nil {
@@ -393,6 +394,12 @@ func (b *outbox) commitOutcomes(results []outcome) (bool, error) {
 				return err
 			}
 			if err = j.save(e); err != nil {
+				return err
+			}
+			confirmed = confirmed || e.State == "confirmed"
+		}
+		if confirmed && b.receiptCheckpoint {
+			if _, err := j.advancePage(); err != nil {
 				return err
 			}
 		}
