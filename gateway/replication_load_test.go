@@ -223,6 +223,7 @@ func TestHandlerTimesExcludeInterruptedLogWrites(t *testing.T) {
 // The supervisor creates its own three disposable clusters. Its pipe accepts
 // only named actions and never takes a path to an operator database.
 type failoverLab struct {
+	planned         bool
 	input           io.WriteCloser
 	output          *json.Decoder
 	other           *service
@@ -391,9 +392,22 @@ func (l *failoverLab) verifyCandidate(t *testing.T, senders []*loadSender) {
 	l.prePromotion = len(receipts)
 }
 
+func plannedHandoff(profile, value string) (bool, error) {
+	if value == "" || value == "0" {
+		return false, nil
+	}
+	if value != "1" || profile != "checkpoint-cutover" {
+		return false, errors.New("LAB_WAL_HANDOFF=1 requires checkpoint-cutover")
+	}
+	return true, nil
+}
+
 func (l *failoverLab) intervene(t *testing.T, d *service, senders []*loadSender, action string, start time.Time) {
 	t.Helper()
 	begin := time.Since(start)
+	if action == "isolate" && l.planned {
+		action = "handoff"
+	}
 	switch action {
 	case "first_down":
 		d.stop(t, true)
@@ -403,10 +417,11 @@ func (l *failoverLab) intervene(t *testing.T, d *service, senders []*loadSender,
 		l.other.stop(t, true)
 	case "second_up":
 		l.other.start(t)
-	case "pause", "resume", "wal_cut", "ack_cut", "heal", "isolate":
+	case "pause", "resume", "wal_cut", "ack_cut", "heal", "isolate", "handoff":
 		l.change(t, action)
 	case "fence":
 		l.verifyCandidate(t, senders)
+		t.Logf("candidate holds all %d saved receipts among %d deliveries", l.confirmed, l.prePromotion)
 	case "promote":
 		cfg, _, _ := l.change(t, action)
 		for _, g := range []*service{d, l.other} {
@@ -577,5 +592,22 @@ func TestAwaitingReceipts(t *testing.T) {
 		[]time.Duration{3 * time.Second, time.Second, 0, 3 * time.Second})
 	if !slices.Equal(got, []int{0, 2, 1, 1}) {
 		t.Fatal("incorrect in-flight samples", got)
+	}
+}
+
+func TestCutoverRequiresAnExplicitHandoff(t *testing.T) {
+	for raw, want := range map[string]bool{"": false, "0": false, "1": true} {
+		planned, err := plannedHandoff("checkpoint-cutover", raw)
+		if err != nil || planned != want {
+			t.Fatal(raw, planned, err)
+		}
+	}
+	for _, mode := range []string{"checkpoint", "partition", "cutover", "smoke"} {
+		if _, err := plannedHandoff(mode, "1"); err == nil {
+			t.Fatal("handoff mislabeled", mode)
+		}
+	}
+	if _, err := plannedHandoff("checkpoint-cutover", "yes"); err == nil {
+		t.Fatal("invalid handoff flag")
 	}
 }

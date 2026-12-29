@@ -549,6 +549,7 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 		"reply_backlog": observedBacklog(p, reply), "receipt_p99_ms": percentile(reply, .99), "observed_enqueue_p99_ms": percentile(accepted, .99),
 		"observed_confirmation_p99_ms": percentile(complete, .99), "last_15s_p99_ms": percentile(complete[max(0, count-15*p.rate):], .99)}
 	if d.lab != nil {
+		t.Logf("verified %d source receipts against the receiver, checking replica tables", count)
 		d.lab.checkReplica(t, count, result)
 		result["events"] = d.lab.events
 		if p.name == "checkpoint-cutover" {
@@ -560,6 +561,11 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 					t.Fatal("missing partition check", k)
 				}
 			}
+			if (d.lab.planned && d.lab.partitionChecks["wal_drained"] != 1) || (!d.lab.planned && d.lab.partitionChecks["wal_drained"] != 0) {
+				t.Fatal("unexpected WAL handoff count")
+			}
+			result["planned_handoff"] = d.lab.planned
+			result["partition_checks"] = d.lab.partitionChecks
 			result["confirmed_before_promotion"] = d.lab.confirmed
 			result["rows_before_promotion"] = d.lab.prePromotion
 			result["blocked_old_writer_starts"] = d.lab.blockedStarts

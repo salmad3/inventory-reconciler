@@ -514,6 +514,8 @@ func TestGatewayLoad(t *testing.T) {
 	if mode == "" {
 		t.Skip("set GATEWAY_LOAD for the isolated capacity test")
 	}
+	planned, err := plannedHandoff(mode, os.Getenv("LAB_WAL_HANDOFF"))
+	check(t, err)
 	window, err := submitWindow(mode, os.Getenv("LOAD_SUBMIT_WINDOW"))
 	check(t, err)
 	replay := mode == "backlog" || mode == "pause"
@@ -539,6 +541,7 @@ func TestGatewayLoad(t *testing.T) {
 			t.Fatal("expected disposable replicated cluster")
 		}
 		lab = prepareReplication(t, s, partition)
+		lab.planned = planned
 		journal = "replicated"
 	} else {
 		journal = loadJournal(t, s)
