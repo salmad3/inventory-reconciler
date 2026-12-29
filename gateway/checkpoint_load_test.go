@@ -116,14 +116,19 @@ func (p *checkpointTrace) poll(ctx context.Context) error {
 		if err := waitUntil(ctx, next); err != nil {
 			return err
 		}
-		raw, err := p.command(ctx, "checkpoint").Output()
+		raw, err := p.command(ctx, "checkpoint", "-advance").Output()
 		if err != nil {
-			return fmt.Errorf("read checkpoint: %w", err)
+			return fmt.Errorf("advance checkpoint: %w", err)
 		}
-		var status sourceStatus
-		if err := json.Unmarshal(raw, &status); err != nil {
+		var page checkpointPageResult
+		if err := json.Unmarshal(raw, &page); err != nil {
 			return err
 		}
+		if page.After != p.last.Confirmed || page.Confirmed-page.After > checkpointPage ||
+			page.More != (page.Confirmed-page.After == checkpointPage && page.Confirmed < page.Lines) {
+			return errors.New("unexpected checkpoint page")
+		}
+		status := page.sourceStatus
 		if err := p.observe(status, time.Now()); err != nil {
 			return err
 		}
@@ -131,7 +136,19 @@ func (p *checkpointTrace) poll(ctx context.Context) error {
 			if status.Bytes != p.bytes || status.Digest != p.digest {
 				return errors.New("final source prefix mismatch")
 			}
+			// Only the final complete audit can release the retained input.
+			raw, err := p.command(ctx, "checkpoint").Output()
+			if err != nil {
+				return fmt.Errorf("audit checkpoint: %w", err)
+			}
+			var full sourceStatus
+			if json.Unmarshal(raw, &full) != nil || full != status {
+				return errors.New("final checkpoint disagrees with pages")
+			}
 			return nil
+		}
+		if page.More {
+			continue
 		}
 		next = maxTime(next.Add(time.Second), time.Now())
 	}
