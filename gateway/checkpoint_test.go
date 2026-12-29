@@ -8,6 +8,7 @@ import (
 	"io"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -265,4 +266,67 @@ func TestCheckpointRejectsEmptySourceFlag(t *testing.T) {
 	if err := runOutbox(t.Context(), []string{"ingest", "-dir", b.root, "-source-id", ""}); err == nil {
 		t.Fatal("empty source ID disabled checkpointing")
 	}
+}
+
+// A busy consumer frees one slot at a time. A burst already waiting
+// upstream should cost one enqueue commit when the next receipts follow.
+func TestSourceRefillCoalescesFreedSlots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := sourceBox(t, 4)
+		check(t, feed(t, b, sourceLines(t, 1, 2, 3), io.Discard))
+		data := sourceLines(t, 1, 2, 3, 4, 5, 6, 7)
+		var output bytes.Buffer
+		done := make(chan error, 1)
+		go func() {
+			done <- b.ingestSource(t.Context(), io.NopCloser(bytes.NewReader(data)), &output, defaultGroupWait, 2*time.Second, uuid(999))
+		}()
+		for i := 1; i <= 3; i++ {
+			time.Sleep(10 * time.Millisecond)
+			confirmLine(t, b, i)
+		}
+		check(t, <-done)
+		var ack []entry
+		if json.Unmarshal(output.Bytes(), &ack) != nil || len(ack) != 4 || ack[0].SourceLine != 4 || ack[3].SourceLine != 7 {
+			t.Fatal("split the refill across multiple journal commits")
+		}
+		expectCursor(t, b, data, 3)
+	})
+}
+
+func TestSourceRefillFallsBackWithHeldWork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := sourceBox(t, 2)
+		check(t, feed(t, b, sourceLines(t, 1), io.Discard))
+		e, err := b.get(uuid(1), false)
+		check(t, err)
+		check(t, b.finish(e, attempt{code: 422, err: errReply}))
+		var output bytes.Buffer
+		start := time.Now()
+		err = b.ingestSource(t.Context(), io.NopCloser(bytes.NewReader(sourceLines(t, 1, 2, 3))), &output, defaultGroupWait, time.Second, uuid(999))
+		if err != errFull || time.Since(start) != time.Second {
+			t.Fatal("partial progress changed the capacity deadline", err, time.Since(start))
+		}
+		var ack []entry
+		check(t, json.Unmarshal(output.Bytes(), &ack))
+		if len(ack) != 1 || ack[0].SourceLine != 2 || ack[0].Created-start.UnixMilli() > 200 {
+			t.Fatal("lost or postponed the fitting prefix")
+		}
+		expectCursor(t, b, sourceLines(t, 1, 2), 0)
+	})
+}
+
+func TestSourceRefillCancellationLeavesOriginalPosition(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := sourceBox(t, 2)
+		original := sourceLines(t, 1)
+		check(t, feed(t, b, original, io.Discard))
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+		defer cancel()
+		var output bytes.Buffer
+		err := b.ingestSource(ctx, io.NopCloser(bytes.NewReader(sourceLines(t, 1, 2, 3))), &output, defaultGroupWait, time.Second, uuid(999))
+		if !errors.Is(err, context.DeadlineExceeded) || output.Len() != 0 {
+			t.Fatal("acknowledged cancelled refill", err)
+		}
+		expectCursor(t, b, original, 0)
+	})
 }

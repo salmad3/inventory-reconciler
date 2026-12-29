@@ -139,9 +139,29 @@ type capacityWaiter struct {
 	end     time.Time
 	step    time.Duration
 	journal string
+	refill  time.Time
 }
 
 const capacityStep = 25 * time.Millisecond
+
+// Allow one short pause for a partially open source window. Consecutive
+// receipts can release the rest of a batch without one sync per slot.
+// A hold or a slow consumer must not strand the fitting prefix.
+const refillWait = 200 * time.Millisecond
+
+func (w *capacityWaiter) waitForBatch() bool {
+	if w == nil || w.journal == "" {
+		return false
+	}
+	now := time.Now()
+	if w.refill.IsZero() {
+		if w.end.Sub(now) < 2*refillWait {
+			return false
+		}
+		w.refill = now.Add(refillWait)
+	}
+	return now.Before(w.refill)
+}
 
 func newCapacityWait(budget time.Duration) *capacityWaiter {
 	return &capacityWaiter{end: time.Now().Add(budget), step: capacityStep}
@@ -207,6 +227,9 @@ func (w *capacityWaiter) run(ctx context.Context, write func() error) (int, erro
 		// backoff even when the deadline falls between two attempts.
 		now := time.Now()
 		resume := now.Add(step + rand.N(step))
+		if w.refill.After(now) && w.refill.Before(resume) {
+			resume = w.refill
+		}
 		if !resume.Before(w.end) {
 			resume = w.end
 			if left := w.end.Sub(now); step == capacityStep && left >= 2*time.Millisecond {
@@ -282,7 +305,7 @@ func (b *outbox) ingestSource(ctx context.Context, src io.ReadCloser, out io.Wri
 			var saved []entry
 			_, err := retry.run(ctx, func() error {
 				var err error
-				saved, err = b.storeSourceRows(rows, b.windowed, position, itemsToWrite[:len(rows)])
+				saved, err = b.storeSourceRows(rows, b.windowed, position, itemsToWrite[:len(rows)], retry)
 				return err
 			})
 			if err != nil {

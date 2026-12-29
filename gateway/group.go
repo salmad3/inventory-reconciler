@@ -258,12 +258,12 @@ func (b *outbox) enqueueGroup(rows []evidence) ([]entry, error) {
 // Only a windowed stream may commit a shorter, contiguous prefix. The
 // atomic manifest and single-row commands never split a transaction.
 func (b *outbox) storeRows(rows []evidence, prefix bool) ([]entry, error) {
-	return b.storeSourceRows(rows, prefix, sourcePrefix{}, nil)
+	return b.storeSourceRows(rows, prefix, sourcePrefix{}, nil, nil)
 }
 
 // The cursor and its rows share a transaction. A producer that lost a race
 // must reopen the source rather than skipping another writer's input.
-func (b *outbox) storeSourceRows(rows []evidence, prefix bool, before sourcePrefix, items []inputRow) ([]entry, error) {
+func (b *outbox) storeSourceRows(rows []evidence, prefix bool, before sourcePrefix, items []inputRow, wait *capacityWaiter) ([]entry, error) {
 	if !b.grouped || len(rows) == 0 || len(rows) > groupSize {
 		return nil, errBox
 	}
@@ -319,6 +319,11 @@ func (b *outbox) storeSourceRows(rows []evidence, prefix bool, before sourcePref
 		if left < len(fresh) {
 			stop := fresh[left]
 			if !prefix || stop == 0 {
+				return errFull
+			}
+			// Only an immutable source can wait for a larger prefix here.
+			// Resolve every ID first and release the lock before sleeping.
+			if mark.Source != "" && wait.waitForBatch() {
 				return errFull
 			}
 			entries = entries[:stop]
