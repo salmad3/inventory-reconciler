@@ -367,18 +367,22 @@ func (d *service) measureCheckpoints(t *testing.T, p stage, ids []string, messag
 	if d.lab != nil && os.Getenv("LOAD_TIMINGS") == "1" {
 		d.lab.change(t, "sample")
 	}
-	resumed := d.exerciseSources(t, p, sources, senders, start)
+	resumed, expired := d.exerciseSources(t, p, sources, senders, start)
 	for _, s := range senders {
-		s.stop(t, false)
+		s.stop(t, expired)
 	}
 	d.stop(t, false)
 	if d.lab != nil {
 		d.lab.other.stop(t, false)
 	}
+	if expired {
+		d.auditInterruption(t, p, sources, senders, start)
+		return
+	}
 	d.auditSources(t, p, mode, sources, senders, start, resumed)
 }
 
-func (d *service) exerciseSources(t *testing.T, p stage, sources []*checkpointTrace, senders []*loadSender, start time.Time) int {
+func (d *service) exerciseSources(t *testing.T, p stage, sources []*checkpointTrace, senders []*loadSender, start time.Time) (int, bool) {
 	t.Helper()
 	ctx, cancel := context.WithDeadline(t.Context(), start.Add(time.Duration(p.seconds+120)*time.Second))
 	var workers sync.WaitGroup
@@ -454,11 +458,15 @@ func (d *service) exerciseSources(t *testing.T, p stage, sources []*checkpointTr
 	for err := range failures {
 		t.Error(err)
 	}
-	check(t, ctx.Err())
 	if resumed == 0 {
 		t.Fatal("missing restoration event")
 	}
-	return resumed
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Error("source drain deadline exceeded")
+		return resumed, true
+	}
+	check(t, ctx.Err())
+	return resumed, false
 }
 
 func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*checkpointTrace, senders []*loadSender, start time.Time, resumed int) {

@@ -99,7 +99,7 @@ def ensure(ok):
         raise ValueError("delivery verification failed")
 
 
-def verify(root, peers, source):
+def verify(root, peers, source, *, interrupted=False):
     from inventory_core.receiver import admin
 
     key = bytes.fromhex((root / "claims.key").read_text().strip())
@@ -131,6 +131,13 @@ def verify(root, peers, source):
         for i, (line, reply) in enumerate(zip(stream, replies, strict=True), 1):
             raw = line.rstrip(b"\n")
             token = tag("delivery", uid(1000 + (i - 1) % peers), uid(i))
+            # An interrupted sender uses null only beyond its durable input
+            # position. A receiver row there would contradict that history.
+            if interrupted and reply is None:
+                ensure(token not in ledger)
+                counts["source_only"] += 1
+                continue
+            ensure(isinstance(reply, str))
             if token not in ledger:
                 ensure(not reply)
                 counts["uncommitted"] += 1
@@ -155,7 +162,7 @@ def verify(root, peers, source):
                 if void:
                     voids.add(event)
                     ensure("void_event" in codes)
-    ensure(not ledger and counts["acknowledged"] > 0)
+    ensure(not ledger and (interrupted or counts["acknowledged"] > 0))
     counts["movements"] = len(rows)
     for item in db.execute("SELECT event,line,review,detail,voided FROM observations"):
         rows.remove(item)
@@ -201,7 +208,9 @@ if __name__ == "__main__":
         generate(Path(location), int(count), int(peers), Path(source))
     elif op == "lock":
         block_writer(Path(location))
-    elif op == "verify":
-        verify(Path(location), int(peers), Path(source))
+    elif op in ("verify", "interrupted"):
+        verify(
+            Path(location), int(peers), Path(source), interrupted=op == "interrupted"
+        )
     else:
         raise ValueError("unknown operation")
