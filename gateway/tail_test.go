@@ -77,6 +77,7 @@ func phaseSummary(t *testing.T, senders []*loadSender, start time.Time, seconds 
 	t.Helper()
 	res := map[string]any{}
 	outcomes := map[string]int{}
+	bins := map[int64]map[string]int{}
 	byPhase := map[string][]time.Duration{}
 	busy := map[string][]int64{}
 	for _, s := range senders {
@@ -92,6 +93,11 @@ func phaseSummary(t *testing.T, senders []*loadSender, start time.Time, seconds 
 				switch point.Outcome {
 				case "confirmed", "unavailable", "overload", "unconfirmed", "other":
 					outcomes[point.Outcome]++
+					slot := max(int64(0), point.End-start.UnixMicro()) / 5_000_000 * 5
+					if bins[slot] == nil {
+						bins[slot] = map[string]int{}
+					}
+					bins[slot][point.Outcome]++
 				default:
 					t.Fatal("invalid post outcome")
 				}
@@ -126,6 +132,7 @@ func phaseSummary(t *testing.T, senders []*loadSender, start time.Time, seconds 
 		res[phase] = map[string]any{"count": len(ds), "p99_ms": percentile(ds, .99), "max_ms": slices.Max(ds).Milliseconds(), "percent_5s": utilization}
 	}
 	res["post"].(map[string]any)["outcomes"] = outcomes
+	res["post"].(map[string]any)["outcomes_5s"] = bins
 	return res
 }
 
@@ -363,5 +370,21 @@ func TestBacklogSeparatesDelayedAdmissionFromQueuedWork(t *testing.T) {
 	got := backlogReport(p, 8, senders, []time.Duration{2 * d, d, 0}, []time.Duration{4 * d, 3 * d, d})
 	if got["peak_upstream_1s"] != 2 || got["peak_accepted_1s"] != 3 || got["peak_outstanding_1s"] != 3 || got["after_enqueue_p99_ms"] != 2000.0 || got["total_limit"] != 16 || got["deferred_reviews"] != 2 || got["full_attempts"] != 3 {
 		t.Fatal(got)
+	}
+}
+
+func TestPostOutcomesIncludeDrain(t *testing.T) {
+	s := new(loadSender)
+	enc := json.NewEncoder(&s.timings)
+	for _, phase := range []string{"scan", "read", "persist", "poll", "pace"} {
+		check(t, enc.Encode(phaseSample{phase, 100, 10}))
+	}
+	check(t, enc.Encode(senderSample{phaseSample{"post", 4_999_999, 10}, "confirmed"}))
+	check(t, enc.Encode(senderSample{phaseSample{"post", 5_000_000, 10}, "unavailable"}))
+	check(t, enc.Encode(senderSample{phaseSample{"post", 11_000_000, 10}, "unavailable"}))
+	got := phaseSummary(t, []*loadSender{s}, time.Unix(0, 0), 10)
+	bins, ok := got["post"].(map[string]any)["outcomes_5s"].(map[int64]map[string]int)
+	if !ok || len(bins) != 3 || bins[0]["confirmed"] != 1 || bins[5]["unavailable"] != 1 || bins[10]["unavailable"] != 1 {
+		t.Fatalf("missing outcome windows including drain: %v", bins)
 	}
 }

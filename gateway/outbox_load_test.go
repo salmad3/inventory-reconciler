@@ -616,63 +616,7 @@ func (d *service) measureOutboxes(t *testing.T, p stage, ids []string, messages 
 		}
 	}
 	if d.lab != nil || os.Getenv("LOAD_TIMINGS") == "1" {
-		gateways := []*service{d}
-		if d.lab != nil {
-			gateways = append(gateways, d.lab.other)
-		}
-		served := []int{}
-		var handlers []map[int]handlerSample
-		var groups []map[int]int
-		var failures, locks []map[string]int
-		bins := map[int]map[string]int{}
-		var refused, attributed, changes int
-		probes := map[string]int{"ready": 0, "unavailable": 0}
-		for _, g := range gateways {
-			raw := g.responses.raw.String()
-			groups = append(groups, commitSizes(raw))
-			changes += strings.Count(raw, "admission changed previous=")
-			probes["ready"] += strings.Count(raw, "storage probe ready=true ")
-			probes["unavailable"] += strings.Count(raw, "storage probe ready=false ")
-			g.responses.refusals(t, start, bins)
-			samples := handlerTimes(raw)
-			handlers = append(handlers, samples)
-			refused += samples[429].Count + samples[503].Count
-			locks = append(locks, lockTimeouts(raw))
-			diag := handlerDiagnostics(raw)
-			categorized := 0
-			for key, n := range diag {
-				if key != "transaction_retries" && key != "retried_reviews" {
-					categorized += n
-				}
-			}
-			if categorized != samples[503].Count || diag["unclassified"] != 0 {
-				t.Fatal("missing failure category")
-			}
-			failures = append(failures, diag)
-			n := samples[201].Count
-			if n == 0 {
-				t.Fatal("gateway served no new reviews")
-			}
-			served = append(served, n)
-		}
-		for _, window := range bins {
-			for _, count := range window {
-				attributed += count
-			}
-		}
-		if attributed != refused {
-			t.Fatal("incomplete refusal timeline")
-		}
-		report["gateway_creates_logged"] = served
-		report["admission_changes"] = changes
-		report["probe_checks"] = probes
-		report["handler_samples"] = handlers
-		if os.Getenv("LOAD_COMMIT_GROUPS") == "1" {
-			report["created_per_commit"] = groups
-		}
-		report["diagnostics"] = failures
-		report["lock_timeouts"] = locks
-		report["refusals_5s"] = bins
+		d.handlerReport(t, start, report)
 	}
 	encoded, err := json.Marshal(report)
 	check(t, err)
@@ -760,4 +704,65 @@ func TestGroupSettingIsExplicit(t *testing.T) {
 			t.Fatal("group setting", v)
 		}
 	}
+}
+
+func (d *service) handlerReport(t *testing.T, start time.Time, report map[string]any) {
+	t.Helper()
+	gateways := []*service{d}
+	if d.lab != nil {
+		gateways = append(gateways, d.lab.other)
+	}
+	served := []int{}
+	var handlers []map[int]handlerSample
+	var groups []map[int]int
+	var failures, locks []map[string]int
+	bins := map[int]map[string]int{}
+	var refused, attributed, changes int
+	probes := map[string]int{"ready": 0, "unavailable": 0}
+	for _, g := range gateways {
+		raw := g.responses.raw.String()
+		groups = append(groups, commitSizes(raw))
+		changes += strings.Count(raw, "admission changed previous=")
+		probes["ready"] += strings.Count(raw, "storage probe ready=true ")
+		probes["unavailable"] += strings.Count(raw, "storage probe ready=false ")
+		g.responses.refusals(t, start, bins)
+		samples := handlerTimes(raw)
+		handlers = append(handlers, samples)
+		refused += samples[429].Count + samples[503].Count
+		locks = append(locks, lockTimeouts(raw))
+		diag := handlerDiagnostics(raw)
+		categorized := 0
+		for key, n := range diag {
+			if key != "transaction_retries" && key != "retried_reviews" {
+				categorized += n
+			}
+		}
+		if categorized != samples[503].Count || diag["unclassified"] != 0 {
+			t.Fatal("missing failure category")
+		}
+		failures = append(failures, diag)
+		n := samples[201].Count
+		if n == 0 {
+			t.Fatal("gateway served no new reviews")
+		}
+		served = append(served, n)
+	}
+	for _, window := range bins {
+		for _, count := range window {
+			attributed += count
+		}
+	}
+	if attributed != refused {
+		t.Fatal("incomplete refusal timeline")
+	}
+	report["gateway_creates_logged"] = served
+	report["admission_changes"] = changes
+	report["probe_checks"] = probes
+	report["handler_samples"] = handlers
+	if os.Getenv("LOAD_COMMIT_GROUPS") == "1" {
+		report["created_per_commit"] = groups
+	}
+	report["diagnostics"] = failures
+	report["lock_timeouts"] = locks
+	report["refusals_5s"] = bins
 }

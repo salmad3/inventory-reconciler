@@ -519,7 +519,10 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 		}
 	}
 	if os.Getenv("LOAD_TIMINGS") == "1" {
-		result["attempts"] = phaseSummary(t, senders, start, p.seconds)["post"].(map[string]any)["outcomes"]
+		phases := phaseSummary(t, senders, start, p.seconds)
+		result["attempts"] = phases["post"].(map[string]any)["outcomes"]
+		result["sender_timings"] = phases
+		d.handlerReport(t, start, result)
 	}
 	report, err := json.Marshal(result)
 	check(t, err)
