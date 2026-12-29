@@ -14,6 +14,24 @@ import (
 	"time"
 )
 
+func TestRetainedLineMustMatchJournal(t *testing.T) {
+	body := []byte("original")
+	line, err := json.Marshal(evidence{uuid(12), body})
+	check(t, err)
+	e := entry{ID: uuid(12), Digest: fingerprint(body)}
+	if !matchesRetainedLine(e, line) || matchesRetainedLine(e, line[:len(line)-1]) {
+		t.Fatal("failed to distinguish a complete source line from a truncated one")
+	}
+	e.ID = uuid(13)
+	if matchesRetainedLine(e, line) {
+		t.Fatal("accepted the wrong message ID")
+	}
+	e.ID, e.Digest = uuid(12), fingerprint([]byte("other payload"))
+	if matchesRetainedLine(e, line) {
+		t.Fatal("accepted a receipt for different input bytes")
+	}
+}
+
 // Six lines missing from the last poll can represent four different states.
 // Build all four using real mTLS requests, a lost reply and an interrupted file.
 func TestRecoverInterruptedCheckpoint(t *testing.T) {
@@ -91,6 +109,13 @@ type stopInventory struct {
 	SourceOnly    int `json:"source_only"`
 }
 
+// A confirmed entry no longer contains the body. Check its saved digest
+// against the retained line independently of the receiver's receipt.
+func matchesRetainedLine(e entry, line []byte) bool {
+	var row evidence
+	return json.Unmarshal(line, &row) == nil && row.ID == e.ID && fingerprint(row.Body) == e.Digest
+}
+
 func (d *service) inventoryAtStop(t *testing.T, srcs []*checkpointTrace, senders []*loadSender) stopInventory {
 	t.Helper()
 	total := 0
@@ -108,24 +133,32 @@ func (d *service) inventoryAtStop(t *testing.T, srcs []*checkpointTrace, senders
 		}
 		input := read(t, src.path)
 		if int64(len(input)) != src.bytes || fingerprint(input) != src.digest ||
-			state.Bytes > src.bytes || fingerprint(input[:state.Bytes]) != state.Digest ||
-			bytes.Count(input[:state.Bytes], []byte{'\n'}) != int(state.Lines) {
+			state.Bytes > src.bytes || fingerprint(input[:state.Bytes]) != state.Digest {
 			t.Fatal("retained file mismatch")
 		}
 		observed += int(src.last.Confirmed)
 		queued += int(state.Lines)
 		check(t, b.groupTx(false, func(j journal) error {
+			prefix := input[:state.Bytes]
 			for n := range int(state.Lines) {
 				index := n*participants + i
 				e, err := j.current(uuid(index + 1))
 				if err != nil || e.SourceLine != int64(n+1) || e.State == "held" {
 					return errBox
 				}
+				line, rest, ok := bytes.Cut(prefix, []byte{'\n'})
+				if !ok || !matchesRetainedLine(e, line) {
+					return errSource
+				}
+				prefix = rest
 				if e.State == "confirmed" {
 					receipts++
 				}
 				receipt := e.Receipt
 				answers[index] = &receipt
+			}
+			if len(prefix) != 0 {
+				return errSource
 			}
 			return nil
 		}))
