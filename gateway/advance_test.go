@@ -315,3 +315,31 @@ func TestReceiptCheckpointFailsClosed(t *testing.T) {
 		t.Fatal("allowed untracked queue")
 	}
 }
+
+func TestReceiptCheckpointStopsAtPageBoundary(t *testing.T) {
+	b := receiptHistory(t, checkpointPage+1)
+	check(t, b.groupTx(true, func(j journal) error {
+		// Only the first receipt is missing in this synthetic history.
+		e, err := j.atLine(1)
+		if err != nil {
+			return err
+		}
+		if err := j.confirmed.Delete([]byte(e.ID)); err != nil {
+			return err
+		}
+		e.State, e.Body, e.Receipt, e.ReceivedAt = "pending", []byte("review"), "", 0
+		return j.save(e)
+	}))
+	check(t, b.enableReceiptCheckpoint())
+	confirmLine(t, b, 1)
+	page, err := b.advanceCheckpoint()
+	check(t, err)
+	if page.After != checkpointPage || page.Confirmed != checkpointPage+1 || page.More {
+		t.Fatal("unbounded receipt scan", page)
+	}
+	s, err := b.checkpoint()
+	check(t, err)
+	if s != page.sourceStatus {
+		t.Fatal("independent audit disagrees", s)
+	}
+}
