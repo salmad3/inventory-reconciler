@@ -80,6 +80,9 @@ type checkpointTrace struct {
 	bytes                       int64
 	digest                      string
 	restarts, timeouts          int
+	fold                        bool
+	folded, saves               int64
+	offers                      []sourceOffer
 }
 
 func (p *checkpointTrace) due(i int) time.Time {
@@ -110,6 +113,24 @@ func (p *checkpointTrace) command(ctx context.Context, op string, args ...string
 	return cmd
 }
 
+// Only the optional receipt writer can move the anchor between polls.
+// The page itself remains bounded even when the anchor has moved.
+func (p *checkpointTrace) observePage(page checkpointPageResult, now time.Time) error {
+	previous := p.last.Confirmed
+	if page.After < previous || (!p.fold && page.After != previous) || page.After > page.Confirmed || page.Confirmed-page.After > checkpointPage ||
+		page.More != (page.Confirmed-page.After == checkpointPage && page.Confirmed < page.Lines) {
+		return errors.New("unexpected checkpoint page")
+	}
+	if err := p.observe(page.sourceStatus, now); err != nil {
+		return err
+	}
+	p.folded += page.After - previous
+	if page.Confirmed > page.After {
+		p.saves++
+	}
+	return nil
+}
+
 func (p *checkpointTrace) poll(ctx context.Context) error {
 	next := p.started.Add(time.Second + time.Duration(p.peer)*time.Second/participants)
 	for {
@@ -124,14 +145,10 @@ func (p *checkpointTrace) poll(ctx context.Context) error {
 		if err := json.Unmarshal(raw, &page); err != nil {
 			return err
 		}
-		if page.After != p.last.Confirmed || page.Confirmed-page.After > checkpointPage ||
-			page.More != (page.Confirmed-page.After == checkpointPage && page.Confirmed < page.Lines) {
-			return errors.New("unexpected checkpoint page")
-		}
-		status := page.sourceStatus
-		if err := p.observe(status, time.Now()); err != nil {
+		if err := p.observePage(page, time.Now()); err != nil {
 			return err
 		}
+		status := page.sourceStatus
 		if status.Confirmed == int64(p.rows) {
 			if status.Bytes != p.bytes || status.Digest != p.digest {
 				return errors.New("final source prefix mismatch")
@@ -186,9 +203,12 @@ func (p *checkpointTrace) send(ctx context.Context) error {
 		if err = waitUntil(ctx, p.due(i)); err != nil {
 			break
 		}
+		due := p.due(i)
+		began := time.Since(due)
 		if _, err = pipe.Write(line); err != nil {
 			break
 		}
+		p.offers[i].record(began, time.Since(due))
 	}
 	pipe.Close()
 	if exit := cmd.Wait(); exit != nil {
@@ -264,6 +284,7 @@ func (d *service) retainedSources(t *testing.T, p stage, messages io.Reader) []*
 		s.digest = hex.EncodeToString(hash.Sum(nil))
 		s.accepted = make([]time.Duration, s.rows)
 		s.complete = make([]time.Duration, s.rows)
+		s.offers = make([]sourceOffer, s.rows)
 		check(t, f.Close())
 	}
 	check(t, syncDir(d.storage.source))
@@ -338,10 +359,15 @@ func TestCatchUpBeforeArrivalsEnd(t *testing.T) {
 
 func (d *service) measureCheckpoints(t *testing.T, p stage, ids []string, messages io.Reader, mode string) {
 	t.Helper()
+	modeFlag := os.Getenv("LOAD_RECEIPT_CHECKPOINT")
+	if modeFlag != "" && modeFlag != "1" && modeFlag != "0" {
+		t.Fatal("expected LOAD_RECEIPT_CHECKPOINT=0 or 1")
+	}
 	sources := d.retainedSources(t, p, messages)
 	senders := make([]*loadSender, len(ids))
 	for i, dir := range ids {
 		src := sources[i]
+		src.fold = modeFlag == "1"
 		init := src.command(t.Context(), "init", "-source-id", src.source, "-grouped", "-identity", dir, "-to", "https://"+d.addr)
 		if d.storage.volume == "isolated" {
 			init.Args = append(init.Args, "-separate-from", d.storage.source)
@@ -352,7 +378,7 @@ func (d *service) measureCheckpoints(t *testing.T, p stage, ids []string, messag
 		if d.storage.volume == "isolated" && (box.volumes == nil || !box.storageCurrent()) {
 			t.Fatal("missing queue placement guard")
 		}
-		s := &loadSender{dir: dir, box: box}
+		s := &loadSender{dir: dir, box: box, fold: src.fold}
 		if d.lab != nil {
 			s.addresses = d.addr + "," + d.lab.other.addr
 			if i%2 == 1 {
@@ -476,7 +502,10 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 	answers := make([]string, count)
 	clocks := make([]deliveryClock, count)
 	var restarts, timeouts int
+	var folded, saves int64
 	for _, src := range sources {
+		folded += src.folded
+		saves += src.saves
 		restarts += src.restarts
 		timeouts += src.timeouts
 		if src.last.Confirmed != int64(src.rows) {
@@ -497,7 +526,10 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 				if created <= -time.Millisecond || final <= 0 || created+final > reply[i]+time.Microsecond {
 					return errors.New("invalid journal or attempt time")
 				}
-				clocks[i] = deliveryClock{max(0, created), reply[i], final, e.Attempts > 1}
+				if !src.offers[n].ok {
+					return errors.New("missing producer handoff")
+				}
+				clocks[i] = deliveryClock{max(0, created), reply[i], final, e.Attempts > 1, src.offers[n]}
 				if reply[i] < 0 || reply[i] > complete[i]+time.Microsecond || accepted[i] > complete[i] {
 					return errors.New("invalid receipt order")
 				}
@@ -535,6 +567,9 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 	}
 	if os.Getenv("LOAD_TIMINGS") == "1" {
 		phases := phaseSummary(t, senders, start, p.seconds)
+		result["receipt_checkpoint"] = sources[0].fold
+		result["lines_advanced_by_sender"] = folded
+		result["checkpoint_poll_writes"] = saves
 		result["slowest_confirmations"] = checkpointTail(complete, clocks)
 		result["attempts"] = phases["post"].(map[string]any)["outcomes"]
 		result["sender_timings"] = phases
@@ -558,5 +593,46 @@ func TestObservedBacklogCountsIndividualReviews(t *testing.T) {
 	state := observedBacklog(p, reply)
 	if state.Peak != 2 || state.Remaining != 2 || state.DrainMS != 2000 {
 		t.Fatal("counted the blocked global prefix as individual reviews", state)
+	}
+}
+
+func TestPollDistinguishesReceiptAndObserverWrites(t *testing.T) {
+	p := checkpointTrace{source: uuid(1), started: time.Now().Add(-time.Minute), rate: 16, rows: 4, accepted: make([]time.Duration, 4), complete: make([]time.Duration, 4)}
+	page := checkpointPageResult{sourceStatus{sourcePrefix{Source: p.source, Lines: 4}, 3}, 2, false}
+	if err := p.observePage(page, time.Now()); err == nil {
+		t.Fatal("accepted a second checkpoint writer without opting in")
+	}
+	p.fold = true
+	check(t, p.observePage(page, time.Now()))
+	if p.folded != 2 || p.saves != 1 {
+		t.Fatal("lost advancement", p.folded, p.saves)
+	}
+	page.After = 1
+	if p.observePage(page, time.Now()) == nil {
+		t.Fatal("accepted rollback")
+	}
+	page.After = 4
+	if p.observePage(page, time.Now()) == nil {
+		t.Fatal("accepted anchor beyond end")
+	}
+	page.After = 3
+	check(t, p.observePage(page, time.Now()))
+	if p.folded != 2 || p.saves != 1 {
+		t.Fatal("idle poll counted a commit")
+	}
+}
+
+func TestSlowestSourceUsesFirstSuccessfulHandoff(t *testing.T) {
+	f := sourceOffer{}
+	f.record(2*time.Second, 3*time.Second)
+	f.record(4*time.Second, 5*time.Second)
+	clocks := []deliveryClock{{created: 6 * time.Second, offer: f}, {created: 2500 * time.Millisecond, offer: f}}
+	m := checkpointTail([]time.Duration{8 * time.Second, 7 * time.Second}, clocks)
+	if m["before_pipe_mean_ms"] != 2000 || m["pipe_write_mean_ms"] != 1000 || m["after_pipe_mean_ms"] != 3000 || m["pipe_overlaps"] != 0 {
+		t.Fatal(m)
+	}
+	m = checkpointTail([]time.Duration{7 * time.Second, 8 * time.Second}, clocks)
+	if m["before_pipe_mean_ms"] != 2000 || m["pipe_write_mean_ms"] != 500 || m["after_pipe_mean_ms"] != 0 || m["pipe_overlaps"] != 1 {
+		t.Fatal(m)
 	}
 }

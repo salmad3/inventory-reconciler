@@ -394,10 +394,10 @@ func TestCheckpointTailKeepsConfirmationCohort(t *testing.T) {
 	confirmed := make([]time.Duration, 100)
 	observed := make([]deliveryClock, len(confirmed))
 	confirmed[5], confirmed[6] = 10*time.Second, 9*time.Second
-	observed[5] = deliveryClock{6 * time.Second, 8 * time.Second, 250 * time.Millisecond, true}
-	observed[6] = deliveryClock{time.Second, 9 * time.Second, time.Second, false}
+	observed[5] = deliveryClock{6 * time.Second, 8 * time.Second, 250 * time.Millisecond, true, sourceOffer{time.Second, 2 * time.Second, true}}
+	observed[6] = deliveryClock{time.Second, 9 * time.Second, time.Second, false, sourceOffer{}}
 	got := checkpointTail(confirmed, observed)
-	want := map[string]float64{"count": 1, "retried": 1, "before_journal_mean_ms": 6000, "queue_mean_ms": 1750, "last_post_mean_ms": 250, "observation_mean_ms": 2000}
+	want := map[string]float64{"count": 1, "retried": 1, "before_journal_mean_ms": 6000, "before_pipe_mean_ms": 1000, "pipe_write_mean_ms": 1000, "after_pipe_mean_ms": 4000, "pipe_overlaps": 0, "queue_mean_ms": 1750, "last_post_mean_ms": 250, "observation_mean_ms": 2000}
 	if len(got) != len(want) {
 		t.Fatal(got)
 	}
@@ -408,16 +408,30 @@ func TestCheckpointTailKeepsConfirmationCohort(t *testing.T) {
 	}
 }
 
+// Replaying a retained file must not erase the original producer stall.
+type sourceOffer struct {
+	start, end time.Duration
+	ok         bool
+}
+
+func (o *sourceOffer) record(start, end time.Duration) {
+	if !o.ok {
+		*o = sourceOffer{start, end, true}
+	}
+}
+
 // Created is sampled inside the enqueue transaction before writing, to
 // millisecond precision. Charge the journal sync to the queue, not the source.
 type deliveryClock struct {
 	created, reply, final time.Duration
 	retried               bool
+	offer                 sourceOffer
 }
 
 func checkpointTail(confirmed []time.Duration, clocks []deliveryClock) map[string]float64 {
 	tail := slowest(confirmed)
-	var totals [4]time.Duration
+	var totals [7]time.Duration
+	var overlap int
 	var retries int
 	for _, i := range tail {
 		c := clocks[i]
@@ -425,12 +439,21 @@ func checkpointTail(confirmed []time.Duration, clocks []deliveryClock) map[strin
 		totals[1] += c.reply - c.created - c.final
 		totals[2] += c.final
 		totals[3] += confirmed[i] - c.reply
+		// A subprocess can enqueue before the writer returns from Write.
+		// Bound pipe attribution by the measured pre-journal interval.
+		start, end := min(c.created, c.offer.start), min(c.created, c.offer.end)
+		if c.offer.end > c.created {
+			overlap++
+		}
+		totals[4] += start
+		totals[5] += end - start
+		totals[6] += c.created - end
 		if c.retried {
 			retries++
 		}
 	}
-	result := map[string]float64{"count": float64(len(tail)), "retried": float64(retries)}
-	for k, name := range []string{"before_journal_mean_ms", "queue_mean_ms", "last_post_mean_ms", "observation_mean_ms"} {
+	result := map[string]float64{"count": float64(len(tail)), "retried": float64(retries), "pipe_overlaps": float64(overlap)}
+	for k, name := range []string{"before_journal_mean_ms", "queue_mean_ms", "last_post_mean_ms", "observation_mean_ms", "before_pipe_mean_ms", "pipe_write_mean_ms", "after_pipe_mean_ms"} {
 		result[name] = math.Round(float64(totals[k])/float64(len(tail))/1e4) / 100
 	}
 	return result

@@ -63,6 +63,7 @@ func loadCapacity(t *testing.T) int {
 }
 
 type loadSender struct {
+	fold           bool
 	slow           bool
 	plan           sourcePlan
 	timings        bytes.Buffer
@@ -84,6 +85,9 @@ func (s *loadSender) start(t *testing.T, d *service) {
 	}
 	cmd := exec.CommandContext(t.Context(), d.binary, "outbox", "drain", "-watch", "-rate", rate, "-dir", s.box.root,
 		"-to", "https://"+d.addr, "-identity", s.dir)
+	if s.fold {
+		cmd.Args = append(cmd.Args, "-advance")
+	}
 	if s.slow && s.plan.Start > 0 {
 		cmd.Args = append(cmd.Args, "-start-rate", strconv.Itoa(s.plan.Start))
 	}
