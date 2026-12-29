@@ -292,9 +292,10 @@ func (d *service) retainedSources(t *testing.T, p stage, messages io.Reader) []*
 }
 
 type sourceBacklog struct {
-	Peak      int   `json:"peak"`
-	Remaining int   `json:"at_end_of_arrivals"`
-	DrainMS   int64 `json:"drain_ms"`
+	Peak       int     `json:"peak"`
+	Remaining  int     `json:"at_end_of_arrivals"`
+	DrainMS    int64   `json:"drain_ms"`
+	FloorP99MS float64 `json:"floor_p99_ms"`
 }
 
 // Subtract each observed row independently. A gap at one sender must
@@ -305,9 +306,11 @@ func observedBacklog(p stage, deltas []time.Duration) sourceBacklog {
 	for i, lag := range deltas {
 		at := time.Duration(i)*time.Second/time.Duration(p.rate) + lag
 		last = max(last, at)
-		second := int((at + time.Second - 1) / time.Second)
+		// A completion exactly on the boundary counts for the elapsed
+		// second only if its arrival was already in that sample.
+		second := max(i/p.rate+1, int((at+time.Second-1)/time.Second))
 		if second <= p.seconds {
-			observations[max(1, second)]++
+			observations[second]++
 		}
 	}
 	var report sourceBacklog
@@ -316,6 +319,7 @@ func observedBacklog(p stage, deltas []time.Duration) sourceBacklog {
 		report.Peak = max(report.Peak, report.Remaining)
 	}
 	report.DrainMS = max(0, last-time.Duration(p.seconds)*time.Second).Milliseconds()
+	report.FloorP99MS = backlogFloor(len(deltas), report.Peak, p.rate)
 	return report
 }
 
@@ -599,6 +603,20 @@ func TestObservedBacklogCountsIndividualReviews(t *testing.T) {
 	state := observedBacklog(p, reply)
 	if state.Peak != 2 || state.Remaining != 2 || state.DrainMS != 2000 {
 		t.Fatal("counted the blocked global prefix as individual reviews", state)
+	}
+}
+
+func TestObservedBacklogBoundsTheFullSchedule(t *testing.T) {
+	// Four unfinished reviews at the first sample. Two can fall above
+	// p99 across all 200 arrivals. The others span at least one interval.
+	p := stage{"checkpoint", 10, 20}
+	lag := make([]time.Duration, p.seconds*p.rate)
+	for _, i := range []int{0, 4, 17, 19} {
+		lag[i] = 2 * time.Second
+	}
+	state := observedBacklog(p, lag)
+	if state.Peak != 4 || state.Remaining != 0 || state.FloorP99MS != 50 {
+		t.Fatal("lost the lower bound after recovery", state)
 	}
 }
 
