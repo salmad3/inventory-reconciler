@@ -81,7 +81,14 @@ func parseGroup(raw []byte) ([]evidence, error) {
 	return rows, nil
 }
 
-func initGroup(dir, binding, source string) error {
+func indexedBinding(binding string, placement []byte) string {
+	if len(placement) > 0 {
+		return binding + indexedNamespace + "/" + fingerprint(placement)
+	}
+	return binding + indexedNamespace
+}
+
+func initGroup(dir, binding, source string, placement []byte) error {
 	db, err := bolt.Open(filepath.Join(dir, groupFile), 0600, nil)
 	if err != nil {
 		return errBox
@@ -103,7 +110,7 @@ func initGroup(dir, binding, source string) error {
 				return err
 			}
 			// Older binaries must refuse writes that would bypass the index.
-			if err := meta.Put([]byte("namespace"), []byte(binding+indexedNamespace)); err != nil {
+			if err := meta.Put([]byte("namespace"), []byte(indexedBinding(binding, placement))); err != nil {
 				return err
 			}
 			if err := meta.Put([]byte("checked"), j.seal(source, entry{})); err != nil {
@@ -133,6 +140,9 @@ func (b *outbox) groupTx(write bool, fn func(journal) error) error {
 		return err
 	}
 	defer lock.Close()
+	if !b.storageCurrent() {
+		return errQueuePlacement
+	}
 	path := filepath.Join(b.root, groupFile)
 	info, err := os.Lstat(path)
 	if err != nil || !b.sameJournal(info) {
@@ -173,12 +183,16 @@ func (b *outbox) groupTx(write bool, fn func(journal) error) error {
 			if !b.tracked {
 				return errBox
 			}
-			expected += indexedNamespace
+			expected = indexedBinding(b.binding, b.placement)
 		}
 		if string(meta.Get([]byte("namespace"))) != expected || (meta.Get([]byte("source")) != nil) != b.tracked {
 			return errBox
 		}
-		return fn(j)
+		err := fn(j)
+		if !b.storageCurrent() {
+			return errQueuePlacement
+		}
+		return err
 	})
 	// Replays need no new metadata page. After rolling back the empty
 	// write, still sync under the queue lock: a previous caller may have
@@ -187,6 +201,9 @@ func (b *outbox) groupTx(write bool, fn func(journal) error) error {
 		err = db.Sync()
 	}
 	if err == nil {
+		if !b.storageCurrent() {
+			return errQueuePlacement
+		}
 		// The path can change while an old descriptor is still writable.
 		// Keep the caller responsible for the input on an uncertain commit.
 		if current, statErr := os.Lstat(path); statErr != nil || !b.sameJournal(current) {

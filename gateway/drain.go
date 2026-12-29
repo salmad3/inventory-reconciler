@@ -246,6 +246,9 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 				}
 				return p, err
 			}
+			if !d.box.storageCurrent() {
+				return p, errQueuePlacement
+			}
 			d.observe("pace", began)
 			began = time.Now()
 			d.next = began.Add(d.interval)
@@ -389,7 +392,7 @@ func runOutbox(ctx context.Context, args []string) error {
 	op := args[0]
 	fs := flag.NewFlagSet("outbox "+op, flag.ContinueOnError)
 	dir := fs.String("dir", "", "absolute private outbox path")
-	var identity, base, id, file, previous, addresses, source string
+	var identity, base, id, file, previous, addresses, source, separate string
 	var rate, startRate, limit, window int
 	var dwell, capacityWait time.Duration
 	var watch, grouped, timings, advance bool
@@ -405,6 +408,13 @@ func runOutbox(ctx context.Context, args []string) error {
 	switch op {
 	case "init", "drain", "rotate":
 		if op == "init" {
+			fs.Func("separate-from", "require indexed storage on a different filesystem from this private source directory", func(dir string) error {
+				if dir == "" || separate != "" {
+					return errQueuePlacement
+				}
+				separate = dir
+				return nil
+			})
 			fs.IntVar(&limit, "max-pending", defaultPending, "maximum unconfirmed reviews, including held entries (8 to 4096)")
 			fs.BoolVar(&grouped, "grouped", false, "use transactional group commits")
 		}
@@ -457,7 +467,7 @@ func runOutbox(ctx context.Context, args []string) error {
 			if limit < groupSize || limit > maxPending {
 				return errors.New("expected max-pending from 8 through 4096")
 			}
-			_, err = createSourceBox(*dir, route, grouped, limit, source)
+			_, err = createSeparatedBox(*dir, route, grouped, limit, source, separate)
 			return err
 		}
 		b, err := openBox(*dir)

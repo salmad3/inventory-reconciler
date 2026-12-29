@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,5 +56,76 @@ func TestStorageGuardRejectsReplacement(t *testing.T) {
 	d = s.g.pool.submit(t.Context(), w, s.pin, sampleID, s.data)
 	if d.Status != 503 || deliveryCause(d) != "storage_placement" || d.Receipt != "" {
 		t.Fatal("replacement reference", d.Status, deliveryCause(d))
+	}
+}
+
+func TestSourceIsolationRefusesSharedOrUnknownPaths(t *testing.T) {
+	root := t.TempDir()
+	check(t, os.Chmod(root, 0700))
+	alias := filepath.Join(root, "alias")
+	check(t, os.Symlink(root, alias))
+	for _, separate := range []string{".", root, alias, filepath.Join(root, "absent")} {
+		dst := filepath.Join(root, "queue")
+		if _, err := createSeparatedBox(dst, fingerprint(nil), true, 16, uuid(999), separate); err == nil {
+			t.Fatal("shared storage accepted")
+		}
+		if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+			t.Fatal("failed setup left queue state behind")
+		}
+	}
+}
+
+func TestIsolatedSourceRestart(t *testing.T) {
+	alt := os.Getenv("TEST_QUEUE_VOLUME")
+	if alt == "" {
+		if info, err := os.Stat("/dev/shm"); err == nil && info.IsDir() {
+			alt = "/dev/shm"
+		} else {
+			t.Skip("set TEST_QUEUE_VOLUME to a second filesystem")
+		}
+	}
+	root, err := os.MkdirTemp(alt, "inv-queue-*")
+	check(t, err)
+	defer os.RemoveAll(root)
+	source := filepath.Join(t.TempDir(), "retained")
+	check(t, os.Mkdir(source, 0700))
+	if err := checkVolume(source, root); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "queue")
+	base, pin := "https://example.test", fingerprint([]byte("original"))
+	binding := routeFor(base, pin)
+	for _, grouped := range []bool{true, false} {
+		if _, err := createSeparatedBox(dir, binding, grouped, 16, "", source); err == nil {
+			t.Fatal("unguarded source")
+		}
+	}
+	b, err := createSeparatedBox(dir, binding, true, 16, uuid(999), source)
+	check(t, err)
+	data := sourceLines(t, 1, 2)
+	check(t, feed(t, b, data, io.Discard))
+	confirmLine(t, b, 1)
+	check(t, rotateSender(dir, base, pin, routeFor(base, fingerprint(nil))))
+	b, err = openBox(dir)
+	check(t, err)
+	expectCursor(t, b, data, 1)
+	check(t, os.Rename(source, source+".held"))
+	check(t, os.Mkdir(source, 0700))
+	if _, err := b.advanceCheckpoint(); err == nil {
+		t.Fatal("active queue accepted a replacement source")
+	}
+	if _, err := openBox(dir); err == nil {
+		t.Fatal("restart accepted a replacement source")
+	}
+	check(t, os.Rename(source, source+".replacement"))
+	check(t, os.Rename(source+".held", source))
+	restored, err := openBox(dir)
+	check(t, err)
+	expectCursor(t, restored, data, 1)
+	check(t, writeRoute(dir, binding, binding, true, true, 16))
+	bypass, err := openBox(dir)
+	check(t, err)
+	if _, err = bypass.checkpoint(); err == nil {
+		t.Fatal("unguarded route opened an isolated journal")
 	}
 }

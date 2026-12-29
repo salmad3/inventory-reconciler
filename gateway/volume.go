@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
+	"unicode/utf8"
 )
 
 var errStoragePlacement = errors.New("expected the SQLite index and reference directory on distinct filesystems")
@@ -50,4 +53,49 @@ func (g *storageGuard) current() bool {
 	}
 	dir, err := os.Lstat(g.other)
 	return err == nil && os.SameFile(dir, g.reference)
+}
+
+// Store the stable reference path and inode in the route. Device numbers
+// can change on remount, so compare the live filesystems on every open.
+const maxPlacement = 4096 + 8
+
+var errQueuePlacement = errors.New("expected the source directory and queue on distinct filesystems with the original private source directory")
+
+func queuePlacement(parent, reference string) ([]byte, error) {
+	if !filepath.IsAbs(reference) || filepath.Clean(reference) != reference || len(reference) > maxPlacement-8 || !utf8.ValidString(reference) {
+		return nil, errQueuePlacement
+	}
+	dir, err := os.Lstat(reference)
+	if err != nil || !privateInfo(dir, true) {
+		return nil, errQueuePlacement
+	}
+	dst, err := os.Stat(parent)
+	if err != nil || !distinctDevices(dst, dir) {
+		return nil, errQueuePlacement
+	}
+	inode := dir.Sys().(*syscall.Stat_t).Ino
+	return append(binary.BigEndian.AppendUint64(nil, uint64(inode)), reference...), nil
+}
+
+func (b *outbox) guardQueue(pin []byte) error {
+	if len(pin) <= 8 || len(pin) > maxPlacement {
+		return errQueuePlacement
+	}
+	other := string(pin[8:])
+	expected, err := queuePlacement(b.root, other)
+	if err != nil || !bytes.Equal(expected, pin) {
+		return errQueuePlacement
+	}
+	ref, err := os.Lstat(other)
+	if err != nil || !privateInfo(ref, true) || !distinctDevices(b.journalFile, ref) ||
+		uint64(ref.Sys().(*syscall.Stat_t).Ino) != binary.BigEndian.Uint64(pin) {
+		return errQueuePlacement
+	}
+	b.placement = bytes.Clone(pin)
+	b.volumes = &storageGuard{index: filepath.Join(b.root, groupFile), original: b.journalFile, other: other, reference: ref}
+	return nil
+}
+
+func (b *outbox) storageCurrent() bool {
+	return b.volumes == nil || b.volumes.current() && private(b.volumes.other, true)
 }

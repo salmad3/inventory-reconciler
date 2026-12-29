@@ -25,6 +25,8 @@ const (
 type outbox struct {
 	root, jobs, done, binding, active string
 	journalFile                       os.FileInfo
+	volumes                           *storageGuard
+	placement                         []byte
 	grouped, tracked                  bool
 	limit                             int
 	windowed                          bool
@@ -95,6 +97,21 @@ func createBox(dir, binding string, grouped bool, limit int) (*outbox, error) {
 }
 
 func createSourceBox(dir, binding string, grouped bool, limit int, source string) (*outbox, error) {
+	return createSeparatedBox(dir, binding, grouped, limit, source, "")
+}
+
+func createSeparatedBox(dir, binding string, grouped bool, limit int, source, other string) (*outbox, error) {
+	var placement []byte
+	if other != "" {
+		if source == "" {
+			return nil, errSource
+		}
+		var err error
+		placement, err = queuePlacement(filepath.Dir(dir), other)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if source != "" && (!grouped || !validMessage(source)) {
 		return nil, errSource
 	}
@@ -109,10 +126,10 @@ func createSourceBox(dir, binding string, grouped bool, limit int, source string
 	if publish(dir, ".gitignore", []byte("*\n")) != nil {
 		return nil, errBox
 	}
-	if grouped && initGroup(dir, binding, source) != nil {
+	if grouped && initGroup(dir, binding, source, placement) != nil {
 		return nil, errBox
 	}
-	if writeRoute(dir, binding, binding, grouped, source != "", limit) != nil || syncDir(filepath.Dir(dir)) != nil {
+	if publishRoute(dir, binding, binding, grouped, source != "", limit, placement) != nil || syncDir(filepath.Dir(dir)) != nil {
 		return nil, errBox
 	}
 	return openBox(dir)
@@ -123,21 +140,22 @@ func openBox(dir string) (*outbox, error) {
 	if !filepath.IsAbs(dir) || !private(dir, true) || !private(b.jobs, true) || !private(b.done, true) {
 		return nil, errBox
 	}
-	pin, err := readPrivate(filepath.Join(dir, "route"), 197)
-	if err != nil || (len(pin) != 192 && len(pin) != 193 && len(pin) != 197) || !receiptPattern.Match(pin[:64]) || !receiptPattern.Match(pin[64:128]) || fingerprint(pin[:len(pin)-64]) != string(pin[len(pin)-64:]) {
+	pin, err := readPrivate(filepath.Join(dir, "route"), 197+maxPlacement)
+	isolated := len(pin) > 197 && pin[128] == 'I'
+	if err != nil || (!isolated && len(pin) != 192 && len(pin) != 193 && len(pin) != 197) || !receiptPattern.Match(pin[:64]) || !receiptPattern.Match(pin[64:128]) || fingerprint(pin[:len(pin)-64]) != string(pin[len(pin)-64:]) {
 		return nil, errBox
 	}
 	// Earlier routes only stored a mode. Preserve existing entries above
 	// the default cap and permit retries while the excess drains.
 	b.limit = defaultPending
 	if len(pin) > 192 {
-		b.tracked = len(pin) == 197 && pin[128] == 'S'
+		b.tracked = isolated || len(pin) == 197 && pin[128] == 'S'
 		b.grouped = pin[128] == 'G' || b.tracked
 		if !b.grouped && (len(pin) != 197 || pin[128] != 'F') {
 			return nil, errBox
 		}
 	}
-	if len(pin) == 197 {
+	if len(pin) >= 197 {
 		b.limit = int(binary.BigEndian.Uint32(pin[129:133]))
 		if b.limit < groupSize || b.limit > maxPending {
 			return nil, errBox
@@ -152,6 +170,11 @@ func openBox(dir string) (*outbox, error) {
 	} else if _, err = os.Lstat(store); !errors.Is(err, os.ErrNotExist) {
 		return nil, errBox
 	}
+	if isolated {
+		if err := b.guardQueue(pin[133 : len(pin)-64]); err != nil {
+			return nil, err
+		}
+	}
 	b.binding, b.active = string(pin[:64]), string(pin[64:128])
 	return b, nil
 }
@@ -160,8 +183,14 @@ func openBox(dir string) (*outbox, error) {
 // The old certificate fingerprint and the same origin must identify the
 // current route. The operator verifies both grants refer to the same partner.
 func writeRoute(dir, namespace, route string, grouped, tracked bool, limit int) error {
+	return publishRoute(dir, namespace, route, grouped, tracked, limit, nil)
+}
+
+func publishRoute(dir, namespace, route string, grouped, tracked bool, limit int, placement []byte) error {
 	mode := byte('F')
-	if tracked {
+	if len(placement) > 0 {
+		mode = 'I'
+	} else if tracked {
 		// Older writers must reject this route instead of bypassing the cursor.
 		mode = 'S'
 	} else if grouped {
@@ -169,6 +198,7 @@ func writeRoute(dir, namespace, route string, grouped, tracked bool, limit int) 
 	}
 	raw := append([]byte(namespace+route), mode)
 	raw = binary.BigEndian.AppendUint32(raw, uint32(limit))
+	raw = append(raw, placement...)
 	return publish(dir, "route", append(raw, fingerprint(raw)...))
 }
 
@@ -188,7 +218,7 @@ func rotateSender(dir, base, previous, route string) error {
 	if b.active != routeFor(base, previous) {
 		return errBound
 	}
-	return writeRoute(dir, b.binding, route, b.grouped, b.tracked, b.limit)
+	return publishRoute(dir, b.binding, route, b.grouped, b.tracked, b.limit, b.placement)
 }
 
 // A separate consumer lease allows enqueue while delivery is blocked.
