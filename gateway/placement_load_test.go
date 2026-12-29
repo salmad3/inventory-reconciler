@@ -113,19 +113,35 @@ func checkVolume(root, alt string) error {
 
 type loadStorage struct{ writer, senders, source, volume string }
 
+func sourceRoot(mode, src, writer string) error {
+	if src == "" {
+		return nil
+	}
+	if mode != "isolated" {
+		return errors.New("LAB_SOURCE_ROOT requires LAB_STORAGE=isolated")
+	}
+	return checkVolume(writer, src)
+}
+
 func loadPaths(t *testing.T, profile string) loadStorage {
 	t.Helper()
 	paths := loadStorage{writer: t.TempDir(), senders: t.TempDir(), source: t.TempDir(), volume: "default"}
 	check(t, os.Chmod(paths.source, 0700))
 	mode := os.Getenv("LAB_STORAGE")
+	source := os.Getenv("LAB_SOURCE_ROOT")
+	alt := os.Getenv("LAB_STORAGE_ROOT")
+	check(t, sourceRoot(mode, source, alt))
 	if mode == "" {
 		return paths
 	}
 	writer, senders, err := placement(mode, profile, os.Getenv("LOAD_JOURNAL"))
 	check(t, err)
-	alt := os.Getenv("LAB_STORAGE_ROOT")
-	check(t, checkVolume(paths.source, alt))
-	roots := []string{paths.source, alt}
+	sourceDevice := paths.source
+	if source != "" {
+		sourceDevice = source
+	}
+	check(t, checkVolume(sourceDevice, alt))
+	roots := []string{sourceDevice, alt}
 	requireRoot := func(name string) string {
 		dir := os.Getenv(name)
 		for _, other := range roots {
@@ -151,6 +167,9 @@ func loadPaths(t *testing.T, profile string) loadStorage {
 		t.Cleanup(func() { check(t, os.RemoveAll(dir)) })
 		return dir
 	}
+	if source != "" {
+		paths.source = fresh(source, "inv-source-")
+	}
 	if writer {
 		paths.writer = fresh(alt, "inv-receiver-")
 	}
@@ -158,4 +177,17 @@ func loadPaths(t *testing.T, profile string) loadStorage {
 		paths.senders = fresh(senderRoot, "inv-outbox-")
 	}
 	return paths
+}
+
+func TestSourceRootRequiresDistinctPrivateDirectory(t *testing.T) {
+	root := t.TempDir()
+	check(t, os.Chmod(root, 0700))
+	for _, mode := range []string{"", "split-all", "isolated"} {
+		if err := sourceRoot(mode, root, root); err == nil {
+			t.Fatal("source co-located with the writer", mode)
+		}
+	}
+	if sourceRoot("isolated", "", root) != nil {
+		t.Fatal("source directory should be optional")
+	}
 }
