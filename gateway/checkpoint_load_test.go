@@ -474,6 +474,7 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 	count := p.seconds * p.rate
 	accepted, complete, reply := make([]time.Duration, count), make([]time.Duration, count), make([]time.Duration, count)
 	answers := make([]string, count)
+	clocks := make([]deliveryClock, count)
 	var restarts, timeouts int
 	for _, src := range sources {
 		restarts += src.restarts
@@ -491,6 +492,12 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 				answers[i] = e.Receipt
 				reply[i] = time.UnixMicro(e.ReceivedAt).Sub(src.due(n))
 				accepted[i], complete[i] = src.accepted[n], src.complete[n]
+				created := time.UnixMilli(e.Created).Sub(src.due(n))
+				final := time.Duration(e.FinalAttemptUS) * time.Microsecond
+				if created <= -time.Millisecond || final <= 0 || created+final > reply[i]+time.Microsecond {
+					return errors.New("invalid journal or attempt time")
+				}
+				clocks[i] = deliveryClock{max(0, created), reply[i], final, e.Attempts > 1}
 				if reply[i] < 0 || reply[i] > complete[i]+time.Microsecond || accepted[i] > complete[i] {
 					return errors.New("invalid receipt order")
 				}
@@ -528,6 +535,7 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 	}
 	if os.Getenv("LOAD_TIMINGS") == "1" {
 		phases := phaseSummary(t, senders, start, p.seconds)
+		result["slowest_confirmations"] = checkpointTail(complete, clocks)
 		result["attempts"] = phases["post"].(map[string]any)["outcomes"]
 		result["sender_timings"] = phases
 		d.handlerReport(t, start, result)

@@ -388,3 +388,50 @@ func TestPostOutcomesIncludeDrain(t *testing.T) {
 		t.Fatalf("missing outcome windows including drain: %v", bins)
 	}
 }
+
+func TestCheckpointTailKeepsConfirmationCohort(t *testing.T) {
+	// The slowest observed confirmation need not have the slowest HTTP reply.
+	confirmed := make([]time.Duration, 100)
+	observed := make([]deliveryClock, len(confirmed))
+	confirmed[5], confirmed[6] = 10*time.Second, 9*time.Second
+	observed[5] = deliveryClock{6 * time.Second, 8 * time.Second, 250 * time.Millisecond, true}
+	observed[6] = deliveryClock{time.Second, 9 * time.Second, time.Second, false}
+	got := checkpointTail(confirmed, observed)
+	want := map[string]float64{"count": 1, "retried": 1, "before_journal_mean_ms": 6000, "queue_mean_ms": 1750, "last_post_mean_ms": 250, "observation_mean_ms": 2000}
+	if len(got) != len(want) {
+		t.Fatal(got)
+	}
+	for name, expected := range want {
+		if got[name] != expected {
+			t.Fatal(name, got)
+		}
+	}
+}
+
+// Created is sampled inside the enqueue transaction before writing, to
+// millisecond precision. Charge the journal sync to the queue, not the source.
+type deliveryClock struct {
+	created, reply, final time.Duration
+	retried               bool
+}
+
+func checkpointTail(confirmed []time.Duration, clocks []deliveryClock) map[string]float64 {
+	tail := slowest(confirmed)
+	var totals [4]time.Duration
+	var retries int
+	for _, i := range tail {
+		c := clocks[i]
+		totals[0] += c.created
+		totals[1] += c.reply - c.created - c.final
+		totals[2] += c.final
+		totals[3] += confirmed[i] - c.reply
+		if c.retried {
+			retries++
+		}
+	}
+	result := map[string]float64{"count": float64(len(tail)), "retried": float64(retries)}
+	for k, name := range []string{"before_journal_mean_ms", "queue_mean_ms", "last_post_mean_ms", "observation_mean_ms"} {
+		result[name] = math.Round(float64(totals[k])/float64(len(tail))/1e4) / 100
+	}
+	return result
+}
