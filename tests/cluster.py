@@ -750,7 +750,12 @@ log_parameter_max_length_on_error = 0
         self.converge()
 
     def converge(self):
-        lsn = self.sql(self.primary, "SELECT pg_current_wal_flush_lsn()::text")
+        # A flush can end inside a record. Commit a small marker on the
+        # disposable writer so every peer has a complete record to replay.
+        lsn = self.sql(
+            self.primary,
+            "SELECT pg_logical_emit_message(true, 'inventory-lab', 'sync')::text",
+        )
         for peer in sorted(self.active - {self.primary}):
             self.wait_replay(peer, lsn)
 

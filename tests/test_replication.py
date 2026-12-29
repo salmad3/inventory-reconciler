@@ -284,6 +284,27 @@ class Streaming(TestCase):
         self.assertTrue(all(row[2] == ("0/1B",) for row in calls[1:]))
         self.assertEqual(lab.checks["link_timeouts"], 1)
 
+    def test_convergence_advances_past_an_open_wal_record(self):
+        with (
+            temporary_cluster() as lab,
+            lab.connect(lab.primary, "reviews") as writer,
+            writer.transaction(),
+        ):
+            # Keep this transaction open. The writer can have flushed a
+            # prefix of the record while its final page remains in memory.
+            end = writer.execute(
+                "SELECT pg_logical_emit_message(true, 'test', repeat('x', 16384))::text"
+            ).fetchone()[0]
+            lab.converge()
+            for peer in lab.active - {lab.primary}:
+                self.assertTrue(
+                    lab.sql(
+                        peer,
+                        "SELECT pg_last_wal_replay_lsn() > %s::pg_lsn",
+                        (end,),
+                    )
+                )
+
     def test_convergence_reports_missing_and_late_samples(self):
         lab = Lab(Path(self.enterContext(TemporaryDirectory())))
         lab.active = {"bravo", "charlie"}
