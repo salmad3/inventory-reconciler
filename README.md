@@ -1,33 +1,16 @@
 # Inventory reconciler
 
-Check incoming and outgoing stock against an independent register and a physical count. The Python command-line tool flags missing, changed or voided movements even when the closing totals agree.
+Use this Python command-line tool to check a warehouse shift before you close the stock ledger. It compares each planned receipt and shipment with a scan, checks the closing count and lists discrepancies for review. Your stock records stay unchanged.
 
-**Experimental.** In [single-host tests](gateway/load/results.md#producer-restarts), producers sometimes timed out waiting for queue space under heavy disk load.
+## Check a shift
 
-## Warehouse example
+The North warehouse team counts 53 boxes of filters, exactly what the stock ledger predicts. Did the team receive 10 boxes or 12?
 
-The North warehouse starts with 48 boxes of filters. The [register](fixtures/register.json) and [scans](fixtures/matched.json) show 12 received and 7 shipped. Staff count 53 boxes at closing.
-
-Run these examples from the repository root with Python 3.12 or later on macOS or Linux. They run offline using the standard library.
-
-```sh
-python3 -m inventory_core check \
-  fixtures/matched.json \
-  --register fixtures/register.json \
-  --format text
-```
-
-```text
-consistent
-Opening   48
-Expected  53
-Computed  53
-Counted   53
-```
-
-The [second set of scans](fixtures/offsetting.json) shows 10 boxes in and 5 out. Both errors disappear in the total.
+The [ledger](fixtures/register.json) starts at 48 boxes and records 12 in and 7 out. The [scans](fixtures/offsetting.json) show 10 in and 5 out. Both give a net gain of five.
 
 ![From 48 boxes, the register adds 12 and subtracts 7. The scans add 10 and subtract 5. Both end at 53.](docs/diagrams/movements.svg)
+
+From the repository root, run the check with Python 3.12 or later on macOS or Linux. It runs offline with the standard library. The first example exits with status `1` because the quantities differ.
 
 ```sh
 python3 -m inventory_core check \
@@ -46,28 +29,42 @@ in-71   expected 12, observed 10
 out-83  expected -7, observed -5
 ```
 
-Omit `--format text` for JSON. Exit status `0` means agreement, `1` means discrepancies and `2` means the check could not run.
+Start with receiving slip `in-71` and scan `scan-11`. Then compare dispatch line `out-83` with `scan-19`. The minus sign means stock left the warehouse. Use the original paperwork to decide which record to correct.
 
-## Your records
+Run the same check with [scans that match the ledger](fixtures/matched.json).
 
-Prepare [two JSON files](docs/evidence.md#input-contract) for one item, site, unit and time window.
+```sh
+python3 -m inventory_core check \
+  fixtures/matched.json \
+  --register fixtures/register.json \
+  --format text
+```
 
-- The **register** supplies the opening balance and expected movements. Their sum gives `Expected`.
-- The **batch** supplies observed movements and a physical count (`Counted`). The tool adds posted movements to the opening balance to get `Computed`.
+```text
+consistent
+Opening   48
+Expected  53
+Computed  53
+Counted   53
+```
 
-Use stable IDs such as `out-83` for the shipment line and `scan-19` for its scan. A movement missing from both sources can go undetected.
+For a script, omit `--format text` to get JSON. Exit status `0` means agreement, `1` means a discrepancy needs review and `2` means the check could not run.
 
-## Commands and storage
+## Use your own records
 
-| Task | Command |
-| --- | --- |
-| Check one batch without saving it | `check` |
-| Track scans across batches | [`audit`](docs/evidence.md#check-across-reviews) with the same SQLite index and key each time |
-| Find reused or voided scans | [`conflicts`](docs/evidence.md#check-across-reviews) on that index |
-| Send a batch to the register owner | [`gateway submit`](gateway/README.md#submit-once-and-inspect) over mutual TLS |
-| Resume delivery after a restart | [`gateway outbox enqueue`](gateway/README.md#queue-a-review-for-durable-delivery) to save locally, then `gateway outbox drain` to send |
-| Resume an interrupted input file | [`gateway outbox ingest -source-id`](gateway/README.md#resume-a-retained-source) with a dedicated grouped queue |
+Export [two JSON files](docs/evidence.md#input-contract) for the same ledger, site, item, unit and time window. Replace the example paths above.
 
-The optional [Go gateway](gateway/README.md) runs the Python check and stores the assessment in SQLite or PostgreSQL. **A receipt confirms storage**, even for a batch with discrepancies. The receiver can [inspect the result](gateway/README.md#submit-once-and-inspect). If the reply is lost, resubmit the same bytes with the same delivery ID.
+- **Register** (`--register`). Include the opening stock and each expected receipt or shipment. Add receipts and subtract shipments to get `Expected`.
+- **Batch** (first argument). Include the scans and an independent closing count (`Counted`). The tool adds posted scans to the opening stock to get `Computed`.
+
+Give each movement a line ID and each scan an event ID. Pair them in both files. Keep those IDs stable across exports. A movement missing from both files can escape detection.
+
+## Keep a history or accept deliveries
+
+For a single shift, `check` needs only the files. To catch a scan used twice across shifts, [run `audit` for each batch and inspect `conflicts`](docs/evidence.md#check-across-reviews). Keep the same SQLite index and key.
+
+If a warehouse sends counts to a separate team that holds the register, the optional [Go gateway](gateway/README.md) runs the comparison over mutually authenticated HTTPS. The warehouse gets a receipt when the receiver stores the review. The receipt confirms storage, even when the counts disagree. The team that holds the register [inspects the result](gateway/README.md#submit-once-and-inspect).
+
+For interrupted transfers, [queue a batch](gateway/README.md#queue-a-review-for-durable-delivery) or [resume a file of batches](gateway/README.md#resume-a-retained-source). Delivery is experimental. In [local recovery tests](gateway/load/results.md), disk contention sometimes left reviews waiting at the source after traffic resumed.
 
 [Verification](docs/verification.md) · [Recovery](gateway/recovery.md) · [Security](SECURITY.md) · [MIT license](LICENSE)
