@@ -99,6 +99,16 @@ func initGroup(dir, binding, source string) error {
 		}
 		if source != "" {
 			j := journal{box: &outbox{binding: binding}, meta: meta}
+			if _, err := meta.CreateBucket([]byte("lines")); err != nil {
+				return err
+			}
+			// Older binaries must refuse writes that would bypass the index.
+			if err := meta.Put([]byte("namespace"), []byte(binding+indexedNamespace)); err != nil {
+				return err
+			}
+			if err := meta.Put([]byte("checked"), j.seal(source, entry{})); err != nil {
+				return err
+			}
 			return j.savePrefix(sourcePrefix{Source: source, Digest: fingerprint(nil)})
 		}
 		return nil
@@ -108,8 +118,8 @@ func initGroup(dir, binding, source string) error {
 var errReplayOnly = errors.New("journal already contains this prefix")
 
 type journal struct {
-	box                      *outbox
-	pending, confirmed, meta *bolt.Bucket
+	box                             *outbox
+	pending, confirmed, meta, lines *bolt.Bucket
 }
 
 // Producers and the consumer share a short local lock. Open one handle per
@@ -153,11 +163,19 @@ func (b *outbox) groupTx(write bool, fn func(journal) error) error {
 	}
 	err = run(func(tx *bolt.Tx) error {
 		meta := tx.Bucket([]byte("route"))
-		j := journal{b, tx.Bucket([]byte("pending")), tx.Bucket([]byte("confirmed")), meta}
-		if j.pending == nil || j.confirmed == nil || meta == nil || string(meta.Get([]byte("namespace"))) != b.binding {
+		j := journal{b, tx.Bucket([]byte("pending")), tx.Bucket([]byte("confirmed")), meta, nil}
+		if j.pending == nil || j.confirmed == nil || meta == nil {
 			return errBox
 		}
-		if (meta.Get([]byte("source")) != nil) != b.tracked {
+		j.lines = meta.Bucket([]byte("lines"))
+		expected := b.binding
+		if j.lines != nil {
+			if !b.tracked {
+				return errBox
+			}
+			expected += indexedNamespace
+		}
+		if string(meta.Get([]byte("namespace"))) != expected || (meta.Get([]byte("source")) != nil) != b.tracked {
 			return errBox
 		}
 		return fn(j)
@@ -293,6 +311,9 @@ func (b *outbox) storeSourceRows(rows []evidence, prefix bool, before sourcePref
 			fresh = fresh[:left]
 		}
 		for _, i := range fresh {
+			if err := j.indexLine(entries[i]); err != nil {
+				return err
+			}
 			if err := j.save(entries[i]); err != nil {
 				return err
 			}

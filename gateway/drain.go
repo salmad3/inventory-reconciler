@@ -392,7 +392,7 @@ func runOutbox(ctx context.Context, args []string) error {
 	var identity, base, id, file, previous, addresses, source string
 	var rate, startRate, limit, window int
 	var dwell, capacityWait time.Duration
-	var watch, grouped, timings bool
+	var watch, grouped, timings, advance bool
 	if op == "init" || op == "ingest" {
 		fs.Func("source-id", "stable UUID of the retained input stream", func(id string) error {
 			if !validMessage(id) {
@@ -431,7 +431,9 @@ func runOutbox(ctx context.Context, args []string) error {
 		if op == "enqueue" {
 			fs.StringVar(&file, "batch", "", "private evidence file")
 		}
-	case "status", "checkpoint":
+	case "checkpoint":
+		fs.BoolVar(&advance, "advance", false, "check up to 128 new consecutive receipts and save the position")
+	case "status":
 	default:
 		return usage
 	}
@@ -489,6 +491,13 @@ func runOutbox(ctx context.Context, args []string) error {
 		return err
 	}
 	if op == "checkpoint" {
+		if advance {
+			page, err := b.advanceCheckpoint()
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(os.Stdout).Encode(page)
+		}
 		point, err := b.checkpoint()
 		if err != nil {
 			return err

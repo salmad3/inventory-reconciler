@@ -65,14 +65,24 @@ func (b *outbox) checkpoint() (sourceStatus, error) {
 		status = sourceStatus{mark, mark.Lines}
 		// A count alone cannot distinguish a torn receipt or a repeated
 		// position from a verified prefix. Check both buckets under one lock.
-		seen := make(map[int64]bool)
+		// Older queues predate the persistent line index.
+		var seen map[int64]bool
+		if j.lines == nil {
+			seen = make(map[int64]bool)
+		}
+		var count int64
 		visit := func(dir string) func([]byte, []byte) error {
 			return func(k, v []byte) error {
 				e, err := b.decode(dir, string(k), v)
 				if err != nil || !validMessage(e.ID) || e.SourceLine < 1 || e.SourceLine > mark.Lines || seen[e.SourceLine] {
 					return errBox
 				}
-				seen[e.SourceLine] = true
+				if j.lines == nil {
+					seen[e.SourceLine] = true
+				} else if !bytes.Equal(j.lines.Get(lineKey(e.SourceLine)), k) {
+					return errBox
+				}
+				count++
 				if dir == b.jobs {
 					if j.confirmed.Get(k) != nil {
 						return errBox
@@ -88,7 +98,17 @@ func (b *outbox) checkpoint() (sourceStatus, error) {
 		if err := j.confirmed.ForEach(visit(b.done)); err != nil {
 			return err
 		}
-		if int64(len(seen)) != mark.Lines {
+		if j.lines != nil {
+			through, err := j.checked(mark)
+			if err != nil || through > status.Confirmed {
+				return errBox
+			}
+			last, _ := j.lines.Cursor().Last()
+			if mark.Lines == 0 && last != nil || mark.Lines != 0 && !bytes.Equal(last, lineKey(mark.Lines)) {
+				return errBox
+			}
+		}
+		if count != mark.Lines {
 			return errBox
 		}
 		return errReplayOnly
