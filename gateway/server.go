@@ -96,26 +96,18 @@ func (g *gateway) process(w http.ResponseWriter, r *http.Request) (string, decis
 	if err != nil || int64(len(data)) != r.ContentLength || len(r.Trailer) > 0 {
 		return reject(400)
 	}
-	p, ok := g.storage.await(r.Context(), deadline, g.backend.probe)
-	if !ok {
-		cause := "storage_wait_timeout"
-		if r.Context().Err() != nil {
-			cause = "worker_cancelled"
-		}
-		return "", decision{Status: 503, Cause: cause}
-	}
-	if p.waited {
-		if current, valid := g.keys.authenticate(r.TLS, g.backend.state); !valid || current != pin {
-			g.storage.complete(p, decision{Status: 403})
-			return reject(403)
-		}
-	}
 	ctx, cancel := deliveryContext(r.Context(), admitted)
 	defer cancel()
-	started := time.Now()
-	result := g.pool.submit(ctx, g.backend, pin, id, data)
-	g.storage.complete(p, result)
-	g.slots.observe(started, result)
+	authorize := func() bool {
+		current, valid := g.keys.authenticate(r.TLS, g.backend.state)
+		return valid && current == pin
+	}
+	result := g.storage.deliver(ctx, deadline, g.backend.probe, authorize, func() decision {
+		started := time.Now()
+		reply := g.pool.submit(ctx, g.backend, pin, id, data)
+		g.slots.observe(started, reply)
+		return reply
+	})
 	return id, result
 }
 
@@ -154,7 +146,7 @@ func deliveryCause(r decision) string {
 	switch r.Cause {
 	case "serialization", "deadlock", "unique_violation", "lock_timeout", "delivery_lock_timeout", "statement_cancelled",
 		"database_shutdown", "database_starting", "connection_limit", "database_error", "database_connection",
-		"standby_guard", "primary_guard", "replica_mismatch", "store_check", "local_state", "storage_placement",
+		"standby_lookup", "connection_lookup", "standby_guard", "primary_guard", "replica_mismatch", "store_check", "local_state", "storage_placement",
 		"worker_start", "queue_timeout", "worker_timeout", "worker_cancelled", "worker_protocol", "storage_wait_timeout":
 		return r.Cause
 	}

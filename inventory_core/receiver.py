@@ -510,6 +510,12 @@ def _deliver_group(root, frames, reserve, session, *, persist_journal):
         return answers, 0
     probe = _decision(_probe, root, [answers[i] for i in eligible], session)
     if isinstance(probe, dict):
+        # Only this read-only snapshot precedes both preparation and the
+        # writer permit. Never label a failed commit or receipt check this way.
+        if probe.get("cause") == "standby_guard":
+            probe["cause"] = "standby_lookup"
+        elif probe.get("cause") == "database_connection":
+            probe["cause"] = "connection_lookup"
         for i in eligible:
             answers[i] = probe.copy()
         return answers, eligible[0]

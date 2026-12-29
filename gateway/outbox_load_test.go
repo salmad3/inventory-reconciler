@@ -717,12 +717,13 @@ func (d *service) handlerReport(t *testing.T, start time.Time, report map[string
 	var groups []map[int]int
 	var failures, locks []map[string]int
 	bins := map[int]map[string]int{}
-	var refused, attributed, changes int
+	var refused, attributed, changes, deferred int
 	probes := map[string]int{"ready": 0, "unavailable": 0}
 	for _, g := range gateways {
 		raw := g.responses.raw.String()
 		groups = append(groups, commitSizes(raw))
 		changes += strings.Count(raw, "admission changed previous=")
+		deferred += strings.Count(raw, "standby lookup deferred")
 		probes["ready"] += strings.Count(raw, "storage probe ready=true ")
 		probes["unavailable"] += strings.Count(raw, "storage probe ready=false ")
 		g.responses.refusals(t, start, bins)
@@ -757,6 +758,7 @@ func (d *service) handlerReport(t *testing.T, start time.Time, report map[string
 	}
 	report["gateway_creates_logged"] = served
 	report["admission_changes"] = changes
+	report["standby_deferrals"] = deferred
 	report["probe_checks"] = probes
 	report["handler_samples"] = handlers
 	if os.Getenv("LOAD_COMMIT_GROUPS") == "1" {

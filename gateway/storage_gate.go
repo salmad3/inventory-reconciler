@@ -2,13 +2,14 @@ package main
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"time"
 )
 
 // A storage outage is shared by all workers on one gateway. After the first
-// failure only one admitted request at a time can test recovery. A request
-// is never submitted twice. Both the waiters and the probe hold their usual
+// failure only one admitted request at a time can test recovery. A write
+// is never dispatched twice. Both the waiters and the probe hold their usual
 // admission slots, including the per-certificate limit.
 const storageWait = 3500 * time.Millisecond
 
@@ -109,10 +110,39 @@ func (g *storageGate) await(ctx context.Context, deadline time.Time, ready func(
 	}
 }
 
+// Only a failed read-only standby lookup can re-enter the gate. Reuse
+// the original admission slot and deadlines. A connection failure may be
+// a topology change. Leave that recovery to the sender and its pinned route.
+func (g *storageGate) deliver(ctx context.Context, deadline time.Time, ready func(context.Context) bool, authorized func() bool, submit func() decision) decision {
+	retry := false
+	for {
+		p, ok := g.await(ctx, deadline, ready)
+		if !ok {
+			cause := "storage_wait_timeout"
+			if ctx.Err() != nil {
+				cause = "worker_cancelled"
+			}
+			return decision{Status: 503, Cause: cause}
+		}
+		if (p.waited || retry) && !authorized() {
+			denied := decision{Status: 403}
+			g.complete(p, denied)
+			return denied
+		}
+		result := submit()
+		g.complete(p, result)
+		if retry || p.waited || deliveryCause(result) != "standby_lookup" || !time.Now().Before(deadline) {
+			return result
+		}
+		retry = true
+		slog.Info("standby lookup deferred")
+	}
+}
+
 func (g *storageGate) complete(p permit, r decision) {
 	var outage bool
 	switch deliveryCause(r) {
-	case "database_connection", "database_shutdown", "database_starting", "primary_guard", "standby_guard":
+	case "connection_lookup", "standby_lookup", "database_connection", "database_shutdown", "database_starting", "primary_guard", "standby_guard":
 		outage = true
 	}
 	g.finish(p, outage, (r.Status == 200 || r.Status == 201) && r.Receipt != "")

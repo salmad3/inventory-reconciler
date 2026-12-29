@@ -536,6 +536,36 @@ stream_reviews(Path(sys.argv[2]), sys.stdin.buffer, sys.stdout.buffer,
         self.assertNotEqual(rows[0]["receipt"], rows[2]["receipt"])
         self.assertEqual(self.count()[1], 2)
 
+    def test_group_identifies_only_read_failures_before_writer_reservation(self):
+        raw = self.framed((PIN, MESSAGE, self.data))
+        for phase, cause, expected in (
+            ("_probe", "standby_guard", "standby_lookup"),
+            ("_probe", "database_connection", "connection_lookup"),
+            ("_probe", "primary_guard", "primary_guard"),
+            ("_commit", "standby_guard", "standby_guard"),
+            ("_commit", "database_connection", "database_connection"),
+        ):
+            out = io.BytesIO()
+            with patch(
+                f"inventory_core.receiver.{phase}", side_effect=StoreFault(cause)
+            ):
+                self.assertEqual(
+                    stream_reviews(
+                        self.root,
+                        io.BytesIO(raw + (b"+" if phase == "_commit" else b"")),
+                        out,
+                        coordinated=True,
+                        grouped=True,
+                    ),
+                    0,
+                )
+            *grant, response = out.getvalue().splitlines()
+            self.assertEqual(grant, [] if phase == "_probe" else [b"write"])
+            self.assertEqual(
+                json.loads(response), {"status": 503, "cause": expected, "sequence": 1}
+            )
+        self.assertEqual(self.count()[1], 0)
+
     def test_group_reads_receipts_in_one_snapshot_before_reserving_writer(self):
         first = PIN, MESSAGE, self.data
         new = ident(809)

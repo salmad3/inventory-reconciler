@@ -187,3 +187,67 @@ func TestReadOnlyProbeSharesDeadlineAndReleasesOnCancellation(t *testing.T) {
 		g.complete(p, decision{Status: 201, Receipt: "verified"})
 	})
 }
+
+func TestRetryOnlyReadOnlyStandbyLookup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			cause       string
+			revoked     bool
+			want, calls int
+		}{
+			{"standby_lookup", false, 201, 2},
+			{"standby_lookup", true, 403, 1},
+			{"connection_lookup", false, 503, 1},
+			{"primary_guard", false, 503, 1},
+			{"standby_guard", false, 503, 1},
+			{"database_connection", false, 503, 1},
+			{"replica_mismatch", false, 503, 1},
+		} {
+			var gate storageGate
+			var attempts, checks, grants int
+			res := gate.deliver(t.Context(), time.Now().Add(time.Second),
+				func(context.Context) bool { checks++; return true },
+				func() bool { grants++; return !tc.revoked },
+				func() decision {
+					attempts++
+					if attempts == 1 {
+						return decision{Status: 503, Cause: tc.cause}
+					}
+					return decision{Status: 201, Receipt: "verified"}
+				})
+			if attempts != tc.calls || res.Status != tc.want || (tc.cause == "standby_lookup") != (checks == 1 && grants == 1) {
+				t.Fatal(tc, res, attempts, checks, grants)
+			}
+		}
+	})
+}
+
+func TestStandbyLookupKeepsOriginalDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, ready := range []bool{false, true} {
+			var g storageGate
+			end := time.Now().Add(time.Second)
+			calls := 0
+			result := g.deliver(t.Context(), end, func(context.Context) bool { return ready }, func() bool { return true }, func() decision {
+				calls++
+				return decision{Status: 503, Cause: "standby_lookup"}
+			})
+			if result.Status != 503 || (ready && calls != 2) || (!ready && (calls != 1 || !time.Now().Equal(end) || result.Cause != "storage_wait_timeout")) {
+				t.Fatal(ready, result, calls)
+			}
+		}
+	})
+}
+
+func TestLookupLabelsRequireReadOnlyGroup(t *testing.T) {
+	for _, cause := range []string{"connection_lookup", "standby_lookup"} {
+		d := decision{Status: 503, Cause: cause}
+		if !d.validPhase(true, false) || d.validPhase(true, true) || d.validPhase(false, false) {
+			t.Fatal("invalid preflight evidence", cause)
+		}
+		d.Status = 201
+		if d.validPhase(true, false) {
+			t.Fatal("success with a failed lookup")
+		}
+	}
+}

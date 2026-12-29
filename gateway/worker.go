@@ -227,7 +227,8 @@ func (p *process) exchange(ctx context.Context, pool *workerPool, grouped bool, 
 	if err != nil {
 		return nil, false
 	}
-	if string(line) == "write\n" {
+	granted := string(line) == "write\n"
+	if granted {
 		permit := pool.writePermit()
 		select {
 		case permit <- struct{}{}:
@@ -255,12 +256,21 @@ func (p *process) exchange(ctx context.Context, pool *workerPool, grouped bool, 
 			}
 		}
 		result, ok := p.readDecision(line)
-		if !ok {
+		if !ok || !result.validPhase(grouped, granted) {
 			return nil, false
 		}
 		results[i] = result
 	}
 	return results, true
+}
+
+// Never accept a pre-write failure label after the writer permit crossed
+// the pipe. A broken exchange has an uncertain outcome and cannot be retried here.
+func (r decision) validPhase(grouped, granted bool) bool {
+	if r.Cause == "standby_lookup" || r.Cause == "connection_lookup" {
+		return grouped && !granted && r.Status == 503
+	}
+	return true
 }
 
 func (p *process) readDecision(line []byte) (decision, bool) {
