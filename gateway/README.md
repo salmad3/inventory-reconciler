@@ -342,6 +342,10 @@ private/gateway outbox init -grouped -dir "$queue" -source-id "$source_id" \
   -identity "$client" -to "$origin"
 ```
 
+To keep the queue on a different filesystem from the input, add `-separate-from "$PWD/private"` to `outbox init` above. Use the absolute path of the private source directory (mode `0700`). Redirect a private file on that filesystem into `ingest`. If you use a pipe, the producer must verify where it saved the original file.
+
+The queue records the directory path and inode. Opening it requires that directory and a journal on a different filesystem. While running, the sender checks for replacement before a new delivery. Keep parent directories under your control. Inode reuse, restored copies and volumes sharing a physical disk limit what this check can detect.
+
 On every restart, including after exit 75, give the producer the same file **from the first byte**. It checks the saved length and SHA-256 digest through the last committed newline before accepting new lines. Append only. Even a change in whitespace in that prefix stops the import.
 
 ```sh
@@ -357,7 +361,17 @@ The journal commits the source position and queued reviews together. Output list
 | `enqueued_through` | Every line through this one has reached the local journal. `prefix_bytes` and `prefix_sha256` cover those original bytes. |
 | `confirmed_through` | Every line through this one has a saved receipt. If lines 1 and 2 are confirmed and line 3 is held, a receipt for line 4 leaves this at 2. |
 
-Keep the whole file until you have checked the final position, digest and receipts. A checkpoint scans the journal under lock and tracks one position per line. Limit file size and use a new queue and source ID for each segment. Preserve the previous receipts. After restoring a backup, reconcile it against the original evidence before resuming. A valid older copy can pass its own checks.
+For progress during delivery, poll a new source queue with this command.
+
+```sh
+private/gateway outbox checkpoint -dir "$queue" -advance
+```
+
+Each call checks the previous boundary receipt at `checked_after`, then examines up to 128 more lines. It saves progress through consecutive receipts and stops at the first gap. If `page_full` is true, poll again to examine the next page. A false value can also mean a review is still pending. Older source queues support only the full check.
+
+**Before releasing a file**, run `outbox checkpoint` without `-advance`. Verify both positions equal the file’s line count, compare its byte count and SHA-256 digest and retain the receipts. The full check can detect damage behind the polling position. It reads the whole journal under lock, as does a producer restart. Split long imports into files with separate queues and source IDs.
+
+After a restore, compare the queue with the original evidence before resuming. An older copy can pass its own checks.
 
 ### Renew the sender certificate
 

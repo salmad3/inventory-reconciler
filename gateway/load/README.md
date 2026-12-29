@@ -73,9 +73,24 @@ The driver discards producer output, kills eight producers and verifies that eac
 
 The driver schedules each producer restart one second after the interruption. A capacity timeout allows one replay and still fails the test. After arrivals end, the driver allows another 120 seconds for all sources to finish. The audit checks the source digests, line positions and receipts against the original inputs and the receiver. Replicated runs also compare the database tables.
 
+### Separate storage
+
+For a checkpoint run, set these variables in the shell before running one of the commands above. Use existing private directories on distinct filesystems. The driver creates and removes a temporary directory inside each one.
+
+```sh
+export LAB_STORAGE=isolated
+export LAB_SOURCE_ROOT=/mnt/input/reviews
+export LAB_SENDER_ROOT=/mnt/queues/journals
+export LAB_STORAGE_ROOT=/mnt/writer/data
+```
+
+Omit `LAB_SOURCE_ROOT` to keep the input files on the default temporary filesystem. For replicated PostgreSQL also set `LAB_STANDBY_ROOT` and `LAB_CASCADE_ROOT` to two more private directories on separate filesystems. The driver checks every pair before taking measurements. It binds each queue to its source directory and checks SQLite placement at the receiver.
+
+Use disk-backed mounts and confirm the physical layout independently. A device number can distinguish two mounted disk images that compete for the same drive. Keep the sender journals on storage with predictable sync times.
+
 ### Reading the checkpoint report
 
-The `CHECKPOINT` line measures time from scheduled arrival. `receipt_p99_ms` ends when the sender validates the HTTP reply. The observer runs `outbox checkpoint` about once a second per queue. Its enqueue and confirmation times include polling, command startup, verification and sync. A later receipt waits for any earlier gap in that file. Each backlog gives the peak at one-second samples, the number still outstanding at the end of arrivals and the extra time to finish.
+The `CHECKPOINT` line measures time from scheduled arrival. `receipt_p99_ms` ends when the sender validates the HTTP reply. The observer runs [`outbox checkpoint -advance`](../README.md#resume-a-retained-source) about once a second per queue. It follows full pages immediately and checks the final result against a separate full scan. Its enqueue and confirmation times include polling, command startup, verification and sync. A later receipt waits for any earlier gap in that file. Each backlog gives the peak at one-second samples, the number still outstanding at the end of arrivals and the extra time to finish.
 
 For the long runs, each sample must cover every review older than five seconds for 15 consecutive seconds after service returns. The final 15 samples must also pass. `caught_up_s` gives the end of the first qualifying interval, or zero on failure. This test threshold distinguishes [recovery under load](results.md#source-checkpoints) from an eventual drain. The short smoke test checks correctness only.
 
