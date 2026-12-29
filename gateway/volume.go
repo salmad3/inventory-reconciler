@@ -25,20 +25,42 @@ func distinctDevices(a, b os.FileInfo) bool {
 	return ok && valid && left.Dev != right.Dev
 }
 
-func guardStorage(state, other string) (*storageGuard, error) {
-	if !filepath.IsAbs(other) || filepath.Clean(other) != other {
-		return nil, errStoragePlacement
-	}
+// A receiver can share a host with more than one competing workload.
+// Pin each directory independently, even if two share the same device.
+type storageChecks []storageGuard
+
+func guardStorage(state string, others ...string) (storageChecks, error) {
 	index := filepath.Join(state, "index.db")
 	file, err := os.Lstat(index)
-	if err != nil || !file.Mode().IsRegular() {
+	if err != nil || !file.Mode().IsRegular() || len(others) == 0 {
 		return nil, errStoragePlacement
 	}
-	dir, err := os.Lstat(other)
-	if err != nil || !dir.IsDir() || !distinctDevices(file, dir) {
-		return nil, errStoragePlacement
+	var guards storageChecks
+	for _, other := range others {
+		if !filepath.IsAbs(other) || filepath.Clean(other) != other {
+			return nil, errStoragePlacement
+		}
+		dir, err := os.Lstat(other)
+		if err != nil || !dir.IsDir() || !distinctDevices(file, dir) {
+			return nil, errStoragePlacement
+		}
+		for _, g := range guards {
+			if os.SameFile(g.reference, dir) {
+				return nil, errStoragePlacement
+			}
+		}
+		guards = append(guards, storageGuard{index: index, other: other, original: file, reference: dir})
 	}
-	return &storageGuard{index: index, other: other, original: file, reference: dir}, nil
+	return guards, nil
+}
+
+func (guards storageChecks) current() bool {
+	for i := range guards {
+		if !guards[i].current() {
+			return false
+		}
+	}
+	return true
 }
 
 // Refuse to dispatch a new group if either mount has been replaced since

@@ -32,12 +32,12 @@ func serve(ctx context.Context, args []string) error {
 	identity := fs.String("identity", "", "private server identity directory")
 	state := fs.String("state", "", "private operator state directory")
 	python := fs.String("python", "", "absolute path to the installed Python interpreter")
-	var other string
-	fs.Func("separate-from", "require SQLite storage on a different filesystem from this absolute directory", func(value string) error {
-		if value == "" || other != "" {
+	var others []string
+	fs.Func("separate-from", "require SQLite storage on a different filesystem from each specified absolute directory", func(value string) error {
+		if value == "" {
 			return errStoragePlacement
 		}
-		other = value
+		others = append(others, value)
 		return nil
 	})
 	groups := fs.Bool("commit-groups", false, "commit waiting reviews together using one receiver worker")
@@ -76,8 +76,8 @@ func serve(ctx context.Context, args []string) error {
 		admissionWait: *wait,
 		storageWait:   *storage,
 	}
-	if other != "" {
-		g.backend.volumes, err = guardStorage(*state, other)
+	if len(others) != 0 {
+		g.backend.volumes, err = guardStorage(*state, others...)
 		if err != nil {
 			return err
 		}

@@ -15,7 +15,7 @@ import (
 const workerLifetime = 256
 
 type worker struct {
-	volumes                *storageGuard
+	volumes                storageChecks
 	python, state          string
 	groups, persistJournal bool
 }

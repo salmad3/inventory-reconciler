@@ -33,7 +33,7 @@ func TestStorageGuardRejectsReplacement(t *testing.T) {
 	info, err := os.Lstat(other)
 	check(t, err)
 	w := s.g.backend
-	w.volumes = &storageGuard{index: index, original: first, other: other, reference: info}
+	w.volumes = storageChecks{{index: index, original: first, other: other, reference: info}}
 	if !w.volumes.current() {
 		t.Fatal("unchanged paths")
 	}
@@ -141,5 +141,40 @@ func TestIsolatedSourceRestart(t *testing.T) {
 	check(t, err)
 	if _, err = bypass.checkpoint(); err == nil {
 		t.Fatal("unguarded route opened an isolated journal")
+	}
+}
+
+func TestServeChecksEveryStorageReference(t *testing.T) {
+	alt := os.Getenv("TEST_QUEUE_VOLUME")
+	if alt == "" {
+		alt = "/dev/shm"
+		if info, err := os.Stat(alt); err != nil || !info.IsDir() {
+			t.Skip("set TEST_QUEUE_VOLUME to a second filesystem")
+		}
+	}
+	state := t.TempDir()
+	put(t, filepath.Join(state, "index.db"), []byte("synthetic"))
+	alt = filepath.Clean(alt)
+	first, err := os.MkdirTemp(alt, "source-")
+	check(t, err)
+	defer os.RemoveAll(first)
+	second, err := os.MkdirTemp(alt, "queue-")
+	check(t, err)
+	defer os.RemoveAll(second)
+	guards, err := guardStorage(state, first, second)
+	check(t, err)
+	if !guards.current() {
+		t.Fatal("rejected distinct SQLite volume")
+	}
+	for _, bad := range []string{first, state, filepath.Join(second, "absent")} {
+		if _, err := guardStorage(state, first, bad); err == nil {
+			t.Fatal("accepted duplicate, shared or absent directory")
+		}
+	}
+	check(t, os.Rename(second, second+".old"))
+	defer os.RemoveAll(second + ".old")
+	check(t, os.Mkdir(second, 0700))
+	if guards.current() {
+		t.Fatal("did not detect replacement of second directory")
 	}
 }

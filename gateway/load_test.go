@@ -121,6 +121,9 @@ func (d *service) start(t *testing.T) {
 		"-listen", d.addr, "-state", s.state, "-python", s.g.backend.python)
 	if d.lab == nil && (d.storage.volume == "writer" || d.storage.volume == "all" || d.storage.volume == "isolated") {
 		cmd.Args = append(cmd.Args, "-separate-from", d.storage.source)
+		if d.storage.volume == "isolated" {
+			cmd.Args = append(cmd.Args, "-separate-from", d.storage.senders)
+		}
 	}
 	cmd.Env = []string{"GOMAXPROCS=4"}
 	if os.Getenv("GATEWAY_LOAD") == "contention" {
