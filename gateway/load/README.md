@@ -61,6 +61,10 @@ LOAD_PYTHON="$PWD/.venv/bin/python" LOAD_JOURNAL=replicated \
   make gateway-load PROFILE=checkpoint-cutover PYTHON=python3.12
 ```
 
+To test [checkpoints written with receipts](../README.md#resume-a-retained-source), add `LOAD_RECEIPT_CHECKPOINT=1` to either command. Keep the same rate and poll interval for the comparison.
+
+By default, `checkpoint-cutover` severs the client and replication connections together. To exercise a [planned handoff](../recovery.md#how-the-local-fence-works) instead, run that profile separately with `LAB_WAL_HANDOFF=1`. The writer must still have a working replication connection. Check `planned_handoff` and the `handoff` event before comparing the two runs.
+
 The driver syncs 16 private [source files](../README.md#resume-a-retained-source) before timing begins. Set `OUTBOX_RATE` from 16 to 160 reviews per second across all sources. Each producer uses a four-entry window, a 500 ms group wait and a 45-second capacity budget. Each consumer can make up to 40 attempts per second.
 
 The driver discards producer output, kills eight producers and verifies that each has a partial checkpoint. It reopens their files from the beginning. Overdue lines are available immediately and the original arrival clock keeps running.
@@ -94,7 +98,15 @@ The `CHECKPOINT` line measures time from scheduled arrival. `receipt_p99_ms` end
 
 With `LOAD_TIMINGS=1`, `slowest_confirmations` tracks the 1% of reviews that took longest to confirm. The means cover the wait until the producer records its enqueue timestamp, the journal write and queue delay including retries, the last HTTP attempt and the wait for the observer. The producer timestamps each entry to the millisecond before syncing it.
 
-If `before_journal_mean_ms` dominates and `enqueue_backlog` keeps growing, check the [retained inputs and storage placement](results.md#source-delays-and-storage-placement). Keep the original arrival clock running. Move competing writers off the device or reduce concurrent producers, then repeat at the same arrival rate before increasing queue capacity.
+The report splits the first interval into time before the driver attempts to feed the line (`before_pipe_mean_ms`), time writing it to the producer pipe (`pipe_write_mean_ms`) and time from that write to the journal timestamp (`after_pipe_mean_ms`). Replay preserves the first successful handoff. If the producer timestamps a line before the driver sees the write return, the report caps the intervals at the journal timestamp and increments `pipe_overlaps`.
+
+The driver uses a monotonic clock for arrivals and observations. It reads the wall clock just before each successful write to align the producer's journal and reply times with that schedule. `early_journal_stamps` counts journal timestamps that would appear at least a millisecond early against the initial wall clock. If the times still disagree at handoff, the drill checks receipts and replicas, then fails without reporting latency.
+
+`lines_advanced_by_sender` counts lines the consumer verified between polls. `checkpoint_poll_writes` counts polls that committed a new position. An idle poll still syncs the journal. Neither count measures physical writes.
+
+Each backlog includes `floor_p99_ms`, the [lower bound](../tail_test.go) on its p99 given the peak number waiting and the arrival rate. If the enqueue floor alone exceeds the confirmation target, the run has already missed it. Later retries can recover receipts but cannot erase that wait.
+
+If `before_journal_mean_ms` dominates and `enqueue_backlog` keeps growing, check the [retained inputs and storage placement](results.md#checkpoint-writes-and-cutover-recovery). Keep the original arrival clock running. Move competing writers off the device or reduce concurrent producers, then repeat at the same arrival rate before increasing queue capacity.
 
 For the long runs, each sample must cover every review older than five seconds for 15 consecutive seconds after service returns. The final 15 samples must also pass. `caught_up_s` gives the end of the first qualifying interval, or zero on failure. This test threshold distinguishes [recovery under load](results.md#source-checkpoints) from an eventual drain. The short smoke test checks correctness only.
 

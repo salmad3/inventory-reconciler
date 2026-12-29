@@ -15,6 +15,48 @@ In separate tests of the [shutdown audit](README.md#after-a-drain-timeout), a lo
 | SQLite | 270 | 292 | 5 | 1 | 86 |
 | PostgreSQL | 266 | 290 | 3 | 3 | 88 |
 
+## Checkpoint writes and cutover recovery
+
+A PostgreSQL cutover at 48 reviews per second met the [recovery target](README.md#reading-the-checkpoint-report) at second 237 when it ran alone. Confirmation p99 was 9.72 s overall and 1.73 s for the final 15 seconds. Despite six HTTP 503 responses during disconnection, all 14,400 receipts matched the input and replica.
+
+With four concurrent [delivery drills](README.md#recovery-during-sustained-arrivals), only SQLite on separate filesystems caught up during arrivals. The drills verified all 43,200 receipts and both PostgreSQL replicas without a producer timeout. Each used [`outbox drain -advance`](../README.md#resume-a-retained-source), as did the single cutover.
+
+| Receiver and placement | Confirmation p99 | Extra time after arrivals | HTTP 503 |
+| --- | ---: | ---: | ---: |
+| PostgreSQL, shared, planned handoff | 107.23 s | 56.83 s | 13 |
+| PostgreSQL, separate, sudden partition | 90.15 s | 52.20 s | 9 |
+| SQLite, shared | 106.11 s | 98.65 s | 24 |
+| SQLite, separate | 15.91 s | 0.97 s | 0 |
+
+All PostgreSQL 503s fell in the five-second interval when the writer lost connectivity. SQLite reported 24 worker timeouts. Each drill scheduled 48 reviews per second on [one shared SSD](#recovery-under-competing-writes), with an indexing job starting at second 150.
+
+During the sudden partition drill, the observer counted as many as 3,668 reviews due without a visible enqueue. That backlog put the [lower bound](README.md#reading-the-checkpoint-report) on observed enqueue p99 at 73.40 s. The measured value was 88.88 s.
+
+For the 144 slowest confirmations, the driver took an average of 17.45 s to start writing each line to the producer and 0.33 s to finish the write. Another 72.91 s passed before the producer recorded the journal timestamp. The last HTTP request averaged 0.23 s.
+
+Without competing drills, the backlog peaked at 369 on the same separate filesystems. From second 115 to the replay pause at 180, the writer averaged 19 ms per log sync alone and 84 ms with competing drills. Test concurrent writers on the intended storage before setting an arrival rate.
+
+Confirmation p99 for the same partition under contention on `9cb7d91` was 116.69 s, close to the [earlier 114.88 s](#source-delays-and-storage-placement). A 104-byte replay gap blocked promotion in the shared PostgreSQL control. Competing work varied between runs.
+
+### Checkpoint frequency
+
+Two PostgreSQL runs on the same filesystem started together at 48 reviews per second each. Both stopped senders for 15 seconds, restarted eight producers and verified all 7,200 receipts against the receiver and replica. Only `LOAD_RECEIPT_CHECKPOINT` differed.
+
+| Checkpoint writer | Polls that committed progress | Confirmation p99 | Final 15 s p99 | Recovery target |
+| --- | ---: | ---: | ---: | --- |
+| Observer | 2,102 | 16.09 s | 4.44 s | Met at 97 s |
+| Consumer with receipts | 0 | 16.00 s | 5.14 s | Missed |
+
+The consumer advanced all 7,200 lines, though the polls still synced the journal. Fewer separate commits gave no clear latency advantage in this pair.
+
+An earlier control and a single cutover remain unverified because a timing error stopped the audit. A [regression test](../checkpoint_load_test.go) shows how a small clock adjustment and millisecond rounding can make an enqueue appear early. The repeats [align timestamps at the input write](README.md#reading-the-checkpoint-report).
+
+### The 40-byte gap
+
+In two disposable PostgreSQL 18.7 clusters, a log record crossed a page boundary inside an open transaction. The standby had received through `0/3002000` and replayed through `0/3001FD8`. Disconnecting it there left 40 bytes it could not replay. The lab refused promotion after fencing the writer.
+
+With the same gap and a working replication link, the [planned handoff](../recovery.md#how-the-local-fence-works) closed client connections and waited for both followers to replay a committed marker. Receive and replay reached `0/30028A8` before promotion. This reproduces a possible cause of the [earlier gap](#replica-verification). The original cutovers lack the evidence for a final audit.
+
 ## Source delays and storage placement
 
 A queue limit can move the wait back to the source. In the final PostgreSQL cutover on separate filesystems, the [slowest 144 reviews](README.md#reading-the-checkpoint-report) averaged 113.53 s before the producer recorded their enqueue times. Journal writes, queuing and retries took another 1.25 s, the last HTTP request 0.28 s and observation 1.00 s.
