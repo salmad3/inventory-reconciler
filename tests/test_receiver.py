@@ -360,6 +360,37 @@ os._exit(10)
         self.assertEqual(permit, b"write")
         return list(map(json.loads, answers))
 
+    def test_reused_journal_cache_is_local_to_the_writer(self):
+        from inventory_core import receiver
+
+        def settings(db):
+            return tuple(
+                db.execute(f"PRAGMA {name}").fetchone()[0]
+                for name in ("cache_size", "synchronous", "cache_spill")
+            )
+
+        def defaults():
+            with receiver.private_connection(self.db, write=True) as db:
+                return settings(db)
+
+        original = defaults()
+        index = receiver._index
+        seen = []
+
+        def capture(db, pending):
+            seen.append(settings(db))
+            return index(db, pending)
+
+        with patch.object(receiver, "_index", capture):
+            (result,) = self.persistent_group((PIN, MESSAGE, self.data))
+        self.assertEqual(result["status"], 201)
+        self.assertEqual(len(seen), 1)
+        cache, sync, spill = seen[0]
+        self.assertEqual(cache, -16384)
+        self.assertEqual(sync, 2)
+        self.assertGreater(spill, 0)
+        self.assertEqual(defaults(), original)
+
     def test_journal_reuse_only_for_explicit_rollback_writes(self):
         journal = self.db.with_name("index.db-journal")
         self.send(self.data)

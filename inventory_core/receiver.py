@@ -353,6 +353,10 @@ def _commit(root, reviews, session, began, *, grouped=False, persist_journal=Fal
                         "persist",
                     ):
                         raise Unavailable
+                    # A large review touches both the line and event indexes.
+                    # Give the single grouped writer room for dirty pages
+                    # before commit. Keep spill enabled for larger histories.
+                    db.execute("PRAGMA main.cache_size=-16384")
                 # The identity table is immutable within a delivery. Check
                 # each distinct key once in this snapshot, including retries.
                 for key in {review.key for review in reviews}:
