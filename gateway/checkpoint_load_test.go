@@ -204,11 +204,11 @@ func (p *checkpointTrace) send(ctx context.Context) error {
 			break
 		}
 		due := p.due(i)
-		began := time.Since(due)
+		began := time.Now()
 		if _, err = pipe.Write(line); err != nil {
 			break
 		}
-		p.offers[i].record(began, time.Since(due))
+		p.offers[i].record(due, began, time.Now())
 	}
 	pipe.Close()
 	if exit := cmd.Wait(); exit != nil {
@@ -507,6 +507,8 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 	clocks := make([]deliveryClock, count)
 	var restarts, timeouts int
 	var folded, saves int64
+	var timingErr error
+	var earlyStamps int
 	for _, src := range sources {
 		folded += src.folded
 		saves += src.saves
@@ -523,19 +525,17 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 					return errBox
 				}
 				answers[i] = e.Receipt
-				reply[i] = time.UnixMicro(e.ReceivedAt).Sub(src.due(n))
 				accepted[i], complete[i] = src.accepted[n], src.complete[n]
-				created := time.UnixMilli(e.Created).Sub(src.due(n))
-				final := time.Duration(e.FinalAttemptUS) * time.Microsecond
-				if created <= -time.Millisecond || final <= 0 || created+final > reply[i]+time.Microsecond {
-					return errors.New("invalid journal or attempt time")
+				clocks[i], err = src.offers[n].delivery(e, complete[i])
+				if err != nil && timingErr == nil {
+					timingErr = fmt.Errorf("source %d line %d: %w", src.peer, n+1, err)
 				}
-				if !src.offers[n].ok {
-					return errors.New("missing producer handoff")
+				reply[i] = clocks[i].reply
+				if accepted[i] > complete[i] && timingErr == nil {
+					timingErr = errors.New("checkpoint observed before enqueue")
 				}
-				clocks[i] = deliveryClock{max(0, created), reply[i], final, e.Attempts > 1, src.offers[n]}
-				if reply[i] < 0 || reply[i] > complete[i]+time.Microsecond || accepted[i] > complete[i] {
-					return errors.New("invalid receipt order")
+				if time.UnixMilli(e.Created).Sub(src.due(n)) <= -time.Millisecond {
+					earlyStamps++
 				}
 			}
 			return nil
@@ -550,7 +550,7 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 		"alternate_volume": d.storage.volume, "source_on_alternate_volume": os.Getenv("LAB_SOURCE_ROOT") != "",
 		"producer_restarts": restarts, "capacity_timeouts": timeouts, "resume_s": resumed, "caught_up_s": when, "peak_prefix_lag": peak,
 		"enqueue_backlog": observedBacklog(p, accepted), "confirmation_backlog": observedBacklog(p, complete),
-		"reply_backlog": observedBacklog(p, reply), "receipt_p99_ms": percentile(reply, .99), "observed_enqueue_p99_ms": percentile(accepted, .99),
+		"observed_enqueue_p99_ms":      percentile(accepted, .99),
 		"observed_confirmation_p99_ms": percentile(complete, .99), "last_15s_p99_ms": percentile(complete[max(0, count-15*p.rate):], .99)}
 	if d.lab != nil {
 		t.Logf("verified %d source receipts against the receiver, checking replica tables", count)
@@ -575,6 +575,14 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 			result["blocked_old_writer_starts"] = d.lab.blockedStarts
 		}
 	}
+	// A timing error invalidates the measurements. Finish checking the
+	// receipts and replicas before failing, without publishing bad timings.
+	if timingErr != nil {
+		t.Fatalf("verified %d receipts (replica rows=%v), invalid timing: %v", count, result["replica_rows"], timingErr)
+	}
+	result["reply_backlog"] = observedBacklog(p, reply)
+	result["receipt_p99_ms"] = percentile(reply, .99)
+	result["early_journal_stamps"] = earlyStamps
 	if os.Getenv("LOAD_TIMINGS") == "1" {
 		phases := phaseSummary(t, senders, start, p.seconds)
 		result["receipt_checkpoint"] = sources[0].fold
@@ -648,8 +656,9 @@ func TestPollDistinguishesReceiptAndObserverWrites(t *testing.T) {
 
 func TestSlowestSourceUsesFirstSuccessfulHandoff(t *testing.T) {
 	f := sourceOffer{}
-	f.record(2*time.Second, 3*time.Second)
-	f.record(4*time.Second, 5*time.Second)
+	due := time.Unix(1000, 0)
+	f.record(due, due.Add(2*time.Second), due.Add(3*time.Second))
+	f.record(due, due.Add(4*time.Second), due.Add(5*time.Second))
 	clocks := []deliveryClock{{created: 6 * time.Second, offer: f}, {created: 2500 * time.Millisecond, offer: f}}
 	m := checkpointTail([]time.Duration{8 * time.Second, 7 * time.Second}, clocks)
 	if m["before_pipe_mean_ms"] != 2000 || m["pipe_write_mean_ms"] != 1000 || m["after_pipe_mean_ms"] != 3000 || m["pipe_overlaps"] != 0 {
@@ -658,5 +667,34 @@ func TestSlowestSourceUsesFirstSuccessfulHandoff(t *testing.T) {
 	m = checkpointTail([]time.Duration{7 * time.Second, 8 * time.Second}, clocks)
 	if m["before_pipe_mean_ms"] != 2000 || m["pipe_write_mean_ms"] != 500 || m["after_pipe_mean_ms"] != 0 || m["pipe_overlaps"] != 1 {
 		t.Fatal(m)
+	}
+}
+
+func TestJournalClockAnchorsToProducerHandoff(t *testing.T) {
+	// The line was offered 50 us late on the monotonic clock. After a
+	// 300 us wall clock correction the journal rounds into the prior ms.
+	due := time.Unix(1000, 0)
+	sent := due.Add(-250 * time.Microsecond)
+	e := entry{Created: sent.Add(100 * time.Microsecond).UnixMilli(), ReceivedAt: sent.Add(10 * time.Millisecond).UnixMicro(), FinalAttemptUS: 5000}
+	if time.UnixMilli(e.Created).Sub(due) != -time.Millisecond {
+		t.Fatal("fixture did not cross the timestamp boundary")
+	}
+	offer := sourceOffer{start: 50 * time.Microsecond, end: 60 * time.Microsecond, wall: sent}
+	c, err := offer.delivery(e, 20*time.Millisecond)
+	check(t, err)
+	if c.created != offer.start || c.reply != 10050*time.Microsecond || c.final != 5*time.Millisecond {
+		t.Fatal("changed the arrival clock", c)
+	}
+	for _, change := range []func(*entry){
+		func(r *entry) { r.Created-- },
+		func(r *entry) { r.FinalAttemptUS = 0 },
+		func(r *entry) { r.FinalAttemptUS = 11000 },
+		func(r *entry) { r.ReceivedAt += 10000 },
+	} {
+		bad := e
+		change(&bad)
+		if _, err := offer.delivery(bad, 20*time.Millisecond); err == nil {
+			t.Fatal("accepted invalid journal time")
+		}
 	}
 }

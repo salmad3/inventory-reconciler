@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"math"
 	"slices"
 	"testing"
@@ -394,7 +395,7 @@ func TestCheckpointTailKeepsConfirmationCohort(t *testing.T) {
 	confirmed := make([]time.Duration, 100)
 	observed := make([]deliveryClock, len(confirmed))
 	confirmed[5], confirmed[6] = 10*time.Second, 9*time.Second
-	observed[5] = deliveryClock{6 * time.Second, 8 * time.Second, 250 * time.Millisecond, true, sourceOffer{time.Second, 2 * time.Second, true}}
+	observed[5] = deliveryClock{6 * time.Second, 8 * time.Second, 250 * time.Millisecond, true, sourceOffer{start: time.Second, end: 2 * time.Second}}
 	observed[6] = deliveryClock{time.Second, 9 * time.Second, time.Second, false, sourceOffer{}}
 	got := checkpointTail(confirmed, observed)
 	want := map[string]float64{"count": 1, "retried": 1, "before_journal_mean_ms": 6000, "before_pipe_mean_ms": 1000, "pipe_write_mean_ms": 1000, "after_pipe_mean_ms": 4000, "pipe_overlaps": 0, "queue_mean_ms": 1750, "last_post_mean_ms": 250, "observation_mean_ms": 2000}
@@ -411,13 +412,34 @@ func TestCheckpointTailKeepsConfirmationCohort(t *testing.T) {
 // Replaying a retained file must not erase the original producer stall.
 type sourceOffer struct {
 	start, end time.Duration
-	ok         bool
+	wall       time.Time
 }
 
-func (o *sourceOffer) record(start, end time.Duration) {
-	if !o.ok {
-		*o = sourceOffer{start, end, true}
+func (o *sourceOffer) record(due, began, finished time.Time) {
+	if o.wall.IsZero() {
+		*o = sourceOffer{began.Sub(due), finished.Sub(due), began.Round(0)}
 	}
+}
+
+// The scheduled arrival and the observer use a monotonic clock. The
+// subprocess stores wall timestamps. Join them at the first successful
+// write, before which the producer cannot have seen this line.
+func (o sourceOffer) delivery(e entry, observed time.Duration) (deliveryClock, error) {
+	if o.wall.IsZero() || o.start < 0 || o.end < o.start {
+		return deliveryClock{}, fmt.Errorf("invalid producer handoff: start=%s end=%s", o.start, o.end)
+	}
+	created := time.UnixMilli(e.Created).Sub(o.wall)
+	reply := time.UnixMicro(e.ReceivedAt).Sub(o.wall)
+	if created <= -time.Millisecond || e.FinalAttemptUS <= 0 || e.FinalAttemptUS > math.MaxInt64/int64(time.Microsecond) {
+		return deliveryClock{}, fmt.Errorf("invalid journal time: enqueue=%s attempt_us=%d", created, e.FinalAttemptUS)
+	}
+	// A millisecond timestamp can round down across the start of the write.
+	created = max(0, created)
+	final := time.Duration(e.FinalAttemptUS) * time.Microsecond
+	if reply < created || final > reply-created+time.Microsecond || reply > observed-o.start+time.Microsecond {
+		return deliveryClock{}, fmt.Errorf("invalid receipt order: enqueue=%s attempt=%s reply=%s observed=%s", created, final, reply, observed-o.start)
+	}
+	return deliveryClock{o.start + created, o.start + reply, final, e.Attempts > 1, o}, nil
 }
 
 // Created is sampled inside the enqueue transaction before writing, to
