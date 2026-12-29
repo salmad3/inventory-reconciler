@@ -20,6 +20,7 @@ class WriterLink:
         self.blocked = None
         self.remaining = 0
         self.held = threading.Event()
+        self.quiescing = False
         self.isolated = False
         self.closed = False
         self.thread = threading.Thread(target=self._serve, daemon=True)
@@ -64,7 +65,7 @@ class WriterLink:
             except OSError:
                 return
             with self.condition:
-                if self.isolated:
+                if self.isolated or self.quiescing:
                     client.close()
                     continue
                 backend = None
@@ -96,6 +97,7 @@ class WriterLink:
                 not self.thread.is_alive()
                 or self.isolated
                 or self.blocked
+                or self.quiescing
                 or port not in self.connections
                 or direction not in ("wal", "ack")
                 or after < 0
@@ -120,6 +122,31 @@ class WriterLink:
             self.blocked = None
             self.condition.notify_all()
             return direction
+
+    def quiesce(self, port):
+        """Keep only the original replication stream until the marker arrives."""
+        with self.condition:
+            if (
+                self.closed
+                or self.isolated
+                or self.quiescing
+                or self.blocked
+                or not self.thread.is_alive()
+                or port not in self.connections
+            ):
+                raise RuntimeError("no live replication stream to drain")
+            self.quiescing = True
+            retained = self.connections[port]
+            for key, pair in list(self.connections.items()):
+                if key != port:
+                    self._disconnect(pair)
+            if (
+                not self.condition.wait_for(
+                    lambda: len(self.connections) <= 1, timeout=2
+                )
+                or self.connections.get(port) is not retained
+            ):
+                raise RuntimeError("could not retain only the replication stream")
 
     def isolate(self):
         with self.condition:

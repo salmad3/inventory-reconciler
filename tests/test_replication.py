@@ -274,7 +274,13 @@ class Streaming(TestCase):
         with patch.object(
             lab,
             "sql",
-            side_effect=["0/1B", psycopg.errors.ConnectionTimeout(), 80, 0, -16],
+            side_effect=[
+                "0/1B",
+                psycopg.errors.ConnectionTimeout(),
+                (80, "0/200", "0/150"),
+                (0, "0/200", "0/1B"),
+                (-16, "0/200", "0/2B"),
+            ],
         ) as sql:
             lab.converge()
         calls = [call.args for call in sql.call_args_list]
@@ -311,11 +317,13 @@ class Streaming(TestCase):
         lab.primary = "bravo"
         for gap in (None, 80, 0):
             with (
-                patch.object(lab, "sql", side_effect=["0/AB", gap]) as sql,
+                patch.object(
+                    lab, "sql", side_effect=["0/AB", (gap, "0/CD", "0/AB")]
+                ) as sql,
                 patch("tests.cluster.time.monotonic", side_effect=[0, 16]),
                 self.assertRaisesRegex(
                     TimeoutError,
-                    f"peer=charlie samples=1 first_gap_bytes={gap} last_gap_bytes={gap}",
+                    f"peer=charlie samples=1 first_gap_bytes={gap} last_gap_bytes={gap} .*target=0/AB replay=0/AB receive=0/CD",
                 ),
             ):
                 lab.converge()
@@ -349,7 +357,14 @@ class Streaming(TestCase):
                 cursor = (
                     connect.return_value.__enter__.return_value.execute.return_value
                 )
-                cursor.fetchone.return_value = (True, gap, state, connected, "0/800")
+                cursor.fetchone.return_value = (
+                    True,
+                    gap,
+                    state,
+                    connected,
+                    "0/800",
+                    "0/800",
+                )
                 lab.promote()
             ctl.assert_not_called()
             connect.assert_called_once_with("bravo", "reviews")
@@ -357,8 +372,8 @@ class Streaming(TestCase):
         with patch.object(lab, "connect") as connect, patch("tests.cluster.time.sleep"):
             cursor = connect.return_value.__enter__.return_value.execute.return_value
             cursor.fetchone.side_effect = [
-                (True, 512, "not paused", False, "0/100"),
-                (True, 0, "not paused", False, "0/300"),
+                (True, 512, "not paused", False, "0/100", "0/300"),
+                (True, 0, "not paused", False, "0/300", "0/300"),
             ]
             lab.wait_candidate()
             self.assertEqual(cursor.fetchone.call_count, 2)
@@ -370,7 +385,14 @@ class Streaming(TestCase):
         lab.system_id = "123"
         with patch.object(lab, "connect") as connect:
             cursor = connect.return_value.__enter__.return_value.execute.return_value
-            cursor.fetchone.return_value = (False, 0, "not paused", False, "0/300")
+            cursor.fetchone.return_value = (
+                False,
+                0,
+                "not paused",
+                False,
+                "0/300",
+                "0/300",
+            )
             with self.assertRaisesRegex(RuntimeError, "unexpected promotion candidate"):
                 lab.wait_candidate()
 
@@ -386,12 +408,92 @@ class Streaming(TestCase):
             ]
             cursor = connect.return_value.__enter__.return_value.execute.return_value
             cursor.fetchone.side_effect = [
-                (True, 512, "not paused", False, "0/100"),
-                (True, 256, "not paused", False, "0/200"),
+                (True, 512, "not paused", False, "0/100", "0/300"),
+                (True, 256, "not paused", False, "0/200", "0/300"),
             ]
             lab.wait_candidate()
         self.assertEqual(connect.call_count, 2)
         self.assertEqual(lab.checks["link_timeouts"], 1)
+
+    def test_candidate_reports_both_positions_on_a_short_record(self):
+        lab = Lab(Path(self.enterContext(TemporaryDirectory())))
+        lab.system_id = "123"
+        with (
+            patch.object(lab, "connect") as connect,
+            patch("tests.cluster.time.monotonic", side_effect=[0, 16]),
+            self.assertRaisesRegex(
+                TimeoutError, r"last_gap_bytes=40 .*replay=0/1FD8 receive=0/2000"
+            ),
+        ):
+            cursor = connect.return_value.__enter__.return_value.execute.return_value
+            cursor.fetchone.return_value = (
+                True,
+                40,
+                "not paused",
+                False,
+                "0/1FD8",
+                "0/2000",
+            )
+            lab.wait_candidate()
+
+    def test_planned_handoff_proves_replay_before_disconnect(self):
+        import psycopg
+
+        with temporary_cluster(partitions=True) as lab:
+            root, body, _, config, cfg = self.reviewer(lab)
+
+            def send():
+                return handle(root, io.BytesIO(f"{PIN} {MESSAGE}\n".encode() + body))
+
+            saved = send()
+            self.assertEqual(saved["status"], 201)
+            port = lab.replication_port()
+            # A single WAL message spans several pages. The commit is
+            # deliberately withheld while a second session drains the link.
+            with (
+                closing(Pair(psycopg, cfg)) as pair,
+                closing(pair.open()) as client,
+                lab.connect("alpha", "reviews") as writer,
+            ):
+                pair.guard(client)
+                writer.execute("BEGIN")
+                end = writer.execute(
+                    "SELECT pg_logical_emit_message(true,'test',repeat('x',32768))::text"
+                ).fetchone()[0]
+                lab.isolate(drain=True)
+                with self.assertRaises(psycopg.OperationalError):
+                    client.execute("SELECT 1")
+                self.assertEqual(send(), {"status": 503})
+                self.assertTrue(
+                    lab.sql(
+                        "bravo", "SELECT pg_last_wal_replay_lsn() > %s::pg_lsn", (end,)
+                    )
+                )
+            self.assertIsNotNone(port)
+            self.assertEqual(lab.checks["wal_drained"], 1)
+            self.assertIsNone(lab.replication_port())
+            lab.link.verify_isolation()
+            with self.assertRaisesRegex(RuntimeError, "fence the writer first"):
+                lab.promote()
+            lab.fence()
+            lab.promote()
+            lab.fenced.verify()
+            self.assertEqual(lab.primary, "bravo")
+            self.assertTrue(lab.linked("bravo", "charlie", True))
+            provision(config, lab.config())
+            self.assertEqual(send(), saved | {"status": 200})
+            self.assertEqual(lab.compare(), 1)
+
+    def test_planned_handoff_never_claims_a_broken_link(self):
+        lab = Lab(Path(self.enterContext(TemporaryDirectory())), partitions=True)
+        lab.link = Mock()
+        with (
+            patch.object(lab, "replication_port", return_value=None),
+            self.assertRaisesRegex(RuntimeError, "replication stream"),
+        ):
+            lab.isolate(drain=True)
+        lab.link.isolate.assert_called_once()
+        self.assertEqual(lab.checks["wal_drained"], 0)
 
     def test_mid_record_partition_blocks_promotion(self):
         with temporary_cluster(partitions=True) as lab:

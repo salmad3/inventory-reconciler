@@ -760,15 +760,19 @@ log_parameter_max_length_on_error = 0
             self.wait_replay(peer, lsn)
 
     def wait_replay(self, peer, target):
-        first = gap = None
+        first = gap = received = replayed = None
         samples = 0
         timeouts = self.checks["link_timeouts"]
 
         def caught_up():
-            nonlocal first, gap, samples
-            gap = self.sql(
+            nonlocal first, gap, samples, received, replayed
+            gap, received, replayed = self.sql(
                 peer,
-                "SELECT (%s::pg_lsn - pg_last_wal_replay_lsn())::bigint",
+                """WITH position AS MATERIALIZED (
+                       SELECT pg_last_wal_replay_lsn() AS replay
+                   )
+                   SELECT json_build_array((%s::pg_lsn - replay)::bigint,
+                        pg_last_wal_receive_lsn()::text, replay::text) FROM position""",
                 (target,),
             )
             if samples == 0:
@@ -782,14 +786,15 @@ log_parameter_max_length_on_error = 0
             raise TimeoutError(
                 f"replication did not converge peer={peer} samples={samples} "
                 f"first_gap_bytes={first} last_gap_bytes={gap} "
-                f"link_timeouts={self.checks['link_timeouts'] - timeouts}"
+                f"link_timeouts={self.checks['link_timeouts'] - timeouts} "
+                f"target={target} replay={replayed} receive={received}"
             ) from exc
 
     def replication_port(self):
         return self.sql(
             "alpha",
-            """SELECT client_port FROM pg_stat_replication
-                       WHERE application_name='bravo' AND state='streaming'""",
+            """SELECT (SELECT client_port FROM pg_stat_replication
+                       WHERE application_name='bravo' AND usename='bravo' AND state='streaming')""",
         )
 
     def cut(self, direction):
@@ -800,9 +805,38 @@ log_parameter_max_length_on_error = 0
         self.converge()
         self.checks[direction] += 1
 
-    def isolate(self):
-        self.link.isolate()
+    def drain_writer(self):
+        # Only a planned handoff can rely on a live replication stream.
+        # Reject new client sockets and wait out in-flight transactions.
+        port = self.replication_port()
+        if not port or not self.linked("alpha", "bravo", True):
+            raise RuntimeError("missing synchronous replication stream")
+        self.link.quiesce(port)
+        wait_for(
+            lambda: self.sql(
+                "alpha",
+                "SELECT NOT EXISTS (SELECT FROM pg_stat_activity WHERE usename='reviewer')",
+            )
+        )
+        self.converge()
+        if self.replication_port() != port or not self.linked("alpha", "bravo", True):
+            raise RuntimeError("replication stream changed during handoff")
+
+    def isolate(self, *, drain=False):
+        try:
+            if drain:
+                self.drain_writer()
+        finally:
+            self.link.isolate()
         self.link.verify_isolation()
+        if drain:
+            # Closing the relay can precede the WAL sender's exit.
+            wait_for(
+                lambda: self.sql(
+                    "alpha", "SELECT NOT EXISTS (SELECT FROM pg_stat_replication)"
+                )
+            )
+            self.checks["wal_drained"] += 1
         if not self.sql("alpha", "SELECT NOT pg_is_in_recovery()"):
             raise RuntimeError("expected a running primary behind the partition")
         self.checks["isolated_live_writer"] += 1
@@ -836,24 +870,26 @@ log_parameter_max_length_on_error = 0
     def wait_candidate(self):
         # Use one local autocommit session for fresh snapshots. Opening it
         # and retrying any handshake timeout share the original deadline.
-        db = first = gap = state = connected = previous = None
+        db = first = gap = state = connected = previous = received = None
         moved = False
         samples = 0
 
         def replayed():
-            nonlocal db, first, gap, state, connected, previous, moved, samples
+            nonlocal db, first, gap, state, connected
+            nonlocal previous, received, moved, samples
             if db is None:
                 db = stack.enter_context(self.connect("bravo", "reviews"))
-            identity, gap, state, connected, position = db.execute(
+            identity, gap, state, connected, position, received = db.execute(
                 """WITH candidate AS MATERIALIZED (
-                       SELECT pg_last_wal_replay_lsn() AS replay
+                       SELECT pg_last_wal_replay_lsn() AS replay,
+                              pg_last_wal_receive_lsn() AS received
                    )
                    SELECT system_identifier::text = %s
                           AND current_setting('cluster_name')='bravo'
                           AND pg_is_in_recovery(),
-                          (pg_last_wal_receive_lsn() - replay)::bigint,
+                          (received - replay)::bigint,
                           CASE WHEN pg_is_in_recovery() THEN pg_get_wal_replay_pause_state() END,
-                          EXISTS (SELECT FROM pg_stat_wal_receiver), replay::text
+                          EXISTS (SELECT FROM pg_stat_wal_receiver), replay::text, received::text
                    FROM candidate, pg_control_system()""",
                 (self.system_id,),
             ).fetchone()
@@ -865,7 +901,13 @@ log_parameter_max_length_on_error = 0
                 moved = True
             previous = position
             samples += 1
-            return gap == 0 and state == "not paused" and connected is False
+            return (
+                gap == 0
+                and position is not None
+                and position == received
+                and state == "not paused"
+                and connected is False
+            )
 
         with ExitStack() as stack:
             try:
@@ -873,7 +915,8 @@ log_parameter_max_length_on_error = 0
             except TimeoutError as exc:
                 raise TimeoutError(
                     f"candidate replay unverified samples={samples} first_gap_bytes={first} "
-                    f"last_gap_bytes={gap} state={state} connected={connected} replay_moved={moved}"
+                    f"last_gap_bytes={gap} state={state} connected={connected} replay_moved={moved} "
+                    f"replay={previous} receive={received}"
                 ) from exc
 
     def promote(self):
@@ -984,6 +1027,7 @@ def main():
                 ack_cut=lambda: lab.cut("ack"),
                 heal=lab.heal,
                 isolate=lab.isolate,
+                handoff=lambda: lab.isolate(drain=True),
             )
         for line in sys.stdin:
             action = line.strip()
