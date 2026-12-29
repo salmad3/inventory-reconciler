@@ -15,6 +15,41 @@ In separate tests of the [shutdown audit](README.md#after-a-drain-timeout), a lo
 | SQLite | 270 | 292 | 5 | 1 | 86 |
 | PostgreSQL | 266 | 290 | 3 | 3 | 88 |
 
+## Source delays and storage placement
+
+A queue limit can move the wait back to the source. In the final PostgreSQL cutover on separate filesystems, the [slowest 144 reviews](README.md#reading-the-checkpoint-report) averaged 113.53 s before the producer recorded their enqueue times. Journal writes, queuing and retries took another 1.25 s, the last HTTP request 0.28 s and observation 1.00 s.
+
+The [four workloads](#recovery-under-competing-writes) each scheduled 48 reviews per second. A SQLite indexing job started at second 150. The control used `4e3db43`. The first repeat added [refill batching](../README.md#stream-reviews-into-a-grouped-queue) and a larger SQLite cache. The final repeat changed the replica check and overlapped with the database test suite. Disk traffic varied across runs on the same SSD.
+
+| Confirmation p99 | Control | First repeat | Final repeat |
+| --- | ---: | ---: | ---: |
+| PostgreSQL, one filesystem | Drain timeout | Replica check failed | Promotion blocked |
+| PostgreSQL, separate filesystems | 121.49 s | 108.16 s | 114.88 s |
+| SQLite, one filesystem | Drain timeout | Drain timeout | 111.60 s |
+| SQLite, separate filesystems | 20.60 s | 15.46 s | 19.72 s |
+
+Only SQLite on separate filesystems met the [recovery target](README.md#reading-the-checkpoint-report) in these trials. Replay verified all receipts after each drain timeout. At shutdown in the first repeat, shared SQLite lacked 1,000 receipts. The receiver held 20 of those reviews, queues held 38 and 942 remained upstream. In the final repeat, shared SQLite finished 92.72 s after arrivals stopped. Fourteen worker timeouts and two queue timeouts accounted for all 16 HTTP 503s.
+
+### One cutover alongside SQLite
+
+A separate trial kept the shared PostgreSQL cutover, SQLite on separate filesystems and the indexing job. The drill scheduled 48 arrivals per second for each receiver. PostgreSQL caught up at second 256. All 14,400 receipts matched the input and replica. Confirmation p99 was 31.33 s overall and 1.66 s in the final 15 seconds. All six HTTP 503s came in the five-second interval when the drill disconnected the writer.
+
+SQLite verified 7,200 receipts and drained in 0.98 s. Its confirmation p99 was 15.26 s overall and 7.39 s in the final 15 seconds. It missed the recovery target despite finishing quickly after arrivals stopped.
+
+### Replica verification
+
+The first shared PostgreSQL repeat ended with a 5,976-byte replay gap. Flushing part of a log record reproduced that gap. The original run lacked the receive position to establish the cause. The [lab](../../tests/cluster.py) now commits a complete marker and waits for every replica to replay it before comparing tables. With the same gap in two disposable clusters, the old check took 8.24 s and the new one took 12 ms.
+
+In the final shared PostgreSQL repeat, the disconnected candidate still had 40 bytes to replay. The lab blocked promotion. Both incomplete cutovers remain unverified.
+
+### Local checks
+
+In a [refill test](../checkpoint_test.go) with one free slot, four waiting reviews and receipts 10 ms apart, batching cut enqueue commits from 24 to 12 over 12 trials. At 300 ms apart both versions needed 48.
+
+Run `python3 -m tests.sqlite_cache` with `TMPDIR` on the volume under test. The [diagnostic](../../tests/sqlite_cache.py) times indexing and commit separately on copies of the same history. In the control, indexing 1,800 movements on top of 20,000 took 35.18 s with the default cache and 6.13 s with a 16 MiB target. Commits took 0.20 s and 2.62 s respectively. The larger cache also had slower trials. With 60,000 movements already stored during the two-workload run, indexing took 0.64 s at the default and 8.50 s at 16 MiB.
+
+In that run the 8 MiB target indexed the 1,800 movements on the shorter history in 285 ms against 301 ms at 16 MiB. Both histories showed file changes before commit at 8 MiB. Neither showed them at 16 MiB. These sequential trials saw different levels of competing traffic.
+
 ## Recovery under competing writes
 
 Two [PostgreSQL cutovers](README.md#recovery-during-sustained-arrivals) ran together for five minutes. Two SQLite workloads started 75 seconds later and ran for 150 seconds at the same rate of 48 reviews per second. All 43,200 receipts matched the inputs, and both surviving PostgreSQL replicas matched their primaries. Only SQLite on separate filesystems met the [recovery target](README.md#reading-the-checkpoint-report).

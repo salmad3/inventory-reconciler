@@ -108,11 +108,11 @@ This operation persists the journal mode. It refuses an absent index or the wron
 
 Run one gateway per SQLite store. Splitting a ledger across stores can hide reuse of a movement ID. On a busy disk, [compare receiver commits](load/README.md#receiver-commits) with `-commit-groups -warm-workers 1 -admission-wait 1s -commit-wait 5ms`.
 
-If another workload competes for writes, [test the receiver on separate storage](load/README.md#sqlite-storage). Keep the full state directory on durable local storage. To check placement, pass `-separate-from /srv/other-workload` to `serve`. Use the absolute path of an existing directory on the competing filesystem.
+If another workload competes for writes, [test the receiver on separate storage](load/README.md#sqlite-storage). Keep the full state directory on durable local storage. On a host that also runs a producer and a sender, add `-separate-from /srv/input -separate-from /srv/queues` to `serve`. Give the absolute path of each existing directory you want to keep off the SQLite filesystem.
 
-The gateway refuses to start if that directory and `index.db` share a filesystem. Before each dispatch it checks both file identities again. If either path disappears or points to a different object, the dispatch fails with HTTP 503 and the gateway logs `storage_placement`. Stop the gateway and verify both mounts before restarting. The check cannot stop a transaction in progress. Two filesystems can still share a physical disk.
+The gateway refuses to start if any listed directory shares a filesystem with `index.db`. Before each dispatch it checks the index and every directory again. If a path disappears or points to a different object, the dispatch fails with HTTP 503 and the gateway logs `storage_placement`. Stop the gateway and verify the mounts before restarting. The check cannot stop a transaction in progress. Two filesystems can still share a physical disk.
 
-If you need rollback journaling, try adding `-persist-journal`. SQLite clears the journal header after a commit and reuses the file for the next write. Reusing the file can [reduce the time a producer waits for space](load/results.md#producer-restarts). The gateway requires grouped writes and refuses this option on WAL or PostgreSQL. Each writer still uses `synchronous=FULL`.
+If you need rollback journaling, try adding `-persist-journal`. SQLite clears the journal header after a commit and reuses the file for the next write. Reusing the file can [reduce the time a producer waits for space](load/results.md#producer-restarts). The gateway requires grouped writes and refuses this option on WAL or PostgreSQL. The single writer requests a [16 MiB page cache](https://www.sqlite.org/pragma.html#pragma_cache_size) per write connection. SQLite can still write dirty pages before commit and uses `synchronous=FULL`.
 
 **Old pages can remain in `index.db-journal`.** Protect it like the database and allow space for the largest transaction. Keep it with the index after a crash so SQLite can recover. To return to the default, restart the gateway without the flag. The setting applies only to that worker’s write connections.
 
@@ -322,6 +322,8 @@ Add `-capacity-wait 5s` to retry a group when the queue lacks space. The produce
 Use `-window 4` to stop this stream from adding new reviews when the queue already has four unconfirmed entries, including holds. The window can range from one through the queue limit. Other producers retain their own limits. When space is tight, the stream commits the first rows that fit. All parts of the collected batch share one retry budget. The producer can exit with status 75 after committing part of that batch. Each complete output line identifies one committed group.
 
 For delays of at least 100 ms before a retry, a windowed producer checks the journal’s modification time every 25–50 ms. A change prompts an earlier capacity check under lock. If the timestamp stays the same or the lookup fails, the regular retry still applies.
+
+With `-source-id` and `-window`, several receipts can free slots in quick succession. If only part of a batch fits and at least 400 ms of the capacity budget remains, the producer allows up to 200 ms for the rest to fit. It then accepts as many rows as it can. Each batch gets one such pause within its original deadline.
 
 The producer limits decoded input awaiting acknowledgment to eight rows or the window size, whichever is smaller. The pipe can hold more bytes. Read responses while writing input so a full output pipe cannot stall both processes. Give independent sources separate queues and feeds. Restart each stalled producer from its last complete acknowledgment. Use the [restart drill](load/README.md#producer-restarts) to check the time budget under load.
 
