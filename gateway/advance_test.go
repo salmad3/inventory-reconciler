@@ -216,3 +216,30 @@ func TestAuditRejectsExtraLineKeys(t *testing.T) {
 		t.Fatal("accepted a line outside the recorded prefix")
 	}
 }
+
+// Time full pages separately from idle polls. Only reset the saved cursor
+// between passes. No fixture creation or cursor reset is on the clock.
+func BenchmarkCheckpointAdvance(b *testing.B) {
+	const n = 16384
+	box := receiptHistory(b, n)
+	var after int64
+	b.ReportAllocs()
+	for b.Loop() {
+		if after == n {
+			b.StopTimer()
+			err := box.groupTx(true, func(j journal) error {
+				return j.meta.Put([]byte("checked"), j.seal(uuid(999), entry{}))
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			after = 0
+			b.StartTimer()
+		}
+		page, err := box.advanceCheckpoint()
+		if err != nil || page.After != after || page.Confirmed != after+checkpointPage {
+			b.Fatalf("invalid page after line %d: %v", after, err)
+		}
+		after = page.Confirmed
+	}
+}
