@@ -119,6 +119,12 @@ func (d *service) start(t *testing.T) {
 	s := d.site
 	cmd := exec.CommandContext(t.Context(), d.binary, "serve", "-identity", s.serverDir,
 		"-listen", d.addr, "-state", s.state, "-python", s.g.backend.python)
+	if !d.storage.exclusions.current() {
+		t.Fatal("writer placement changed before restart")
+	}
+	for _, g := range d.storage.exclusions {
+		cmd.Args = append(cmd.Args, "-separate-from", g.other)
+	}
 	if d.lab == nil && (d.storage.volume == "writer" || d.storage.volume == "all" || d.storage.volume == "isolated") {
 		cmd.Args = append(cmd.Args, "-separate-from", d.storage.source)
 		if d.storage.volume == "isolated" {
@@ -546,6 +552,8 @@ func TestGatewayLoad(t *testing.T) {
 	} else {
 		journal = loadJournal(t, s)
 	}
+	storage.exclusions, err = writerExclusions(s.state, journal, os.Getenv("LAB_WRITER_EXCLUDES"))
+	check(t, err)
 	identities := identitiesForTest(t, s)
 	var count int
 	if mode == "producers" {

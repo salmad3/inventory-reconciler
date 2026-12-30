@@ -547,7 +547,8 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 	checks := checkIndex(t, d.site, answers)
 	when, peak := caughtUp(p, complete, resumed)
 	result := map[string]any{"profile": p.name, "journal": mode, "rate": p.rate, "seconds": p.seconds, "scheduled": count, "checks": checks,
-		"alternate_volume": d.storage.volume, "source_on_alternate_volume": os.Getenv("LAB_SOURCE_ROOT") != "",
+		"excluded_writer_roots": len(d.storage.exclusions),
+		"alternate_volume":      d.storage.volume, "source_on_alternate_volume": os.Getenv("LAB_SOURCE_ROOT") != "",
 		"producer_restarts": restarts, "capacity_timeouts": timeouts, "resume_s": resumed, "caught_up_s": when, "peak_prefix_lag": peak,
 		"enqueue_backlog": observedBacklog(p, accepted), "confirmation_backlog": observedBacklog(p, complete),
 		"observed_enqueue_p99_ms":      percentile(accepted, .99),

@@ -111,7 +111,20 @@ func checkVolume(root, alt string) error {
 	return nil
 }
 
-type loadStorage struct{ writer, senders, source, volume string }
+type loadStorage struct {
+	writer, senders, source, volume string
+	exclusions                      storageChecks
+}
+
+func writerExclusions(state, journal, raw string) (storageChecks, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	if journal != "delete" && journal != "persist" && journal != "wal" {
+		return nil, errors.New("LAB_WRITER_EXCLUDES requires a SQLite receiver")
+	}
+	return guardStorage(state, filepath.SplitList(raw)...)
+}
 
 func sourceRoot(mode, src, writer string) error {
 	if src == "" {
@@ -189,5 +202,53 @@ func TestSourceRootRequiresDistinctPrivateDirectory(t *testing.T) {
 	}
 	if sourceRoot("isolated", "", root) != nil {
 		t.Fatal("source directory should be optional")
+	}
+}
+
+// Per-drill placement cannot see another drill's database. Keep explicit
+// references through restarts so a promoted node stays protected too.
+func TestCompetingWriterRoots(t *testing.T) {
+	state := t.TempDir()
+	put(t, filepath.Join(state, "index.db"), []byte("fixture"))
+	for _, raw := range []string{".", state, filepath.Join(state, "missing"), state + string(os.PathListSeparator)} {
+		if _, err := writerExclusions(state, "persist", raw); err == nil {
+			t.Fatal("accepted", raw)
+		}
+	}
+	if _, err := writerExclusions(state, "replicated", state); err == nil {
+		t.Fatal("supported non-SQLite receiver")
+	}
+	if paths, err := writerExclusions(state, "replicated", ""); err != nil || len(paths) != 0 {
+		t.Fatal(paths, err)
+	}
+	alt := os.Getenv("TEST_QUEUE_VOLUME")
+	if alt == "" {
+		alt = "/dev/shm"
+		if info, err := os.Stat(alt); err != nil || !info.IsDir() {
+			t.Skip("set TEST_QUEUE_VOLUME")
+		}
+	}
+	first, err := os.MkdirTemp(alt, "competing-")
+	check(t, err)
+	defer os.RemoveAll(first)
+	second, err := os.MkdirTemp(alt, "competing-")
+	check(t, err)
+	defer os.RemoveAll(second)
+	sep := string(os.PathListSeparator)
+	for _, extra := range []string{"", first, state, "relative"} {
+		if _, err := writerExclusions(state, "wal", first+sep+extra); err == nil {
+			t.Fatal("ignored bad secondary root")
+		}
+	}
+	got, err := writerExclusions(state, "persist", first+sep+second)
+	check(t, err)
+	if len(got) != 2 || got[0].other != first || got[1].other != second {
+		t.Fatal("lost competing writer", got)
+	}
+	check(t, os.Rename(first, first+".old"))
+	defer os.RemoveAll(first + ".old")
+	check(t, os.Mkdir(first, 0700))
+	if got.current() {
+		t.Fatal("accepted a replacement across restarts")
 	}
 }
