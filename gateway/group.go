@@ -316,6 +316,20 @@ func (b *outbox) storeSourceRows(rows []evidence, prefix bool, before sourcePref
 		for k, _ := c.First(); k != nil && left > 0; k, _ = c.Next() {
 			left--
 		}
+		// A later receipt frees a pending slot even when a held line
+		// prevents the checkpoint from moving. Bound that suffix too,
+		// using the same transaction that will append the new prefix.
+		if b.maxAhead > 0 {
+			if j.lines == nil || mark.Source == "" {
+				return errSource
+			}
+			checked, err := j.checked(mark)
+			if err != nil {
+				return err
+			}
+			room := int64(b.maxAhead) - (mark.Lines - checked)
+			left = int(min(int64(left), max(0, room)))
+		}
 		if left < len(fresh) {
 			stop := fresh[left]
 			if !prefix || stop == 0 {

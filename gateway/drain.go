@@ -393,7 +393,7 @@ func runOutbox(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("outbox "+op, flag.ContinueOnError)
 	dir := fs.String("dir", "", "absolute private outbox path")
 	var identity, base, id, file, previous, addresses, source, separate string
-	var rate, startRate, limit, window int
+	var rate, startRate, limit, window, ahead int
 	var dwell, capacityWait time.Duration
 	var watch, grouped, timings, advance bool
 	if op == "init" || op == "ingest" {
@@ -433,6 +433,7 @@ func runOutbox(ctx context.Context, args []string) error {
 		}
 	case "ingest":
 		fs.IntVar(&window, "window", 0, "soft limit on unconfirmed reviews (zero uses the queue limit)")
+		fs.IntVar(&ahead, "max-ahead", 0, "limit source lines beyond the saved checkpoint (requires -window and -source-id, zero disables)")
 		fs.DurationVar(&capacityWait, "capacity-wait", 0, "retry a full batch for up to this duration (maximum 1m)")
 		fs.DurationVar(&dwell, "wait", defaultGroupWait, "maximum group wait (1ms to 1s)")
 	case "enqueue-group":
@@ -537,6 +538,14 @@ func runOutbox(ctx context.Context, args []string) error {
 			b, err = b.producerWindow(window)
 			if err != nil {
 				return errors.New("expected a window within queue capacity")
+			}
+		}
+		if ahead != 0 {
+			if source == "" {
+				return errSource
+			}
+			if err := b.limitAhead(ahead); err != nil {
+				return err
 			}
 		}
 		return b.ingestSource(ctx, os.Stdin, os.Stdout, dwell, capacityWait, source)

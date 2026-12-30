@@ -28,7 +28,7 @@ type outbox struct {
 	volumes                           *storageGuard
 	placement                         []byte
 	grouped, tracked                  bool
-	limit                             int
+	limit, maxAhead                   int
 	windowed, receiptCheckpoint       bool
 }
 

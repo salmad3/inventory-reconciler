@@ -88,16 +88,31 @@ func (j journal) checkpointStart() (checkpointPageResult, error) {
 	return checkpointPageResult{sourceStatus: sourceStatus{mark, after}, After: after}, nil
 }
 
-func (b *outbox) enableReceiptCheckpoint() error {
+func (b *outbox) requireCheckpoint() error {
 	if !b.tracked {
 		return errSource
 	}
-	err := b.groupTx(false, func(j journal) error {
+	return b.groupTx(false, func(j journal) error {
 		_, err := j.checkpointStart()
 		return err
 	})
+}
+
+func (b *outbox) enableReceiptCheckpoint() error {
+	err := b.requireCheckpoint()
 	b.receiptCheckpoint = err == nil
 	return err
+}
+
+func (b *outbox) limitAhead(lines int) error {
+	if !b.windowed || lines < b.limit || lines > maxPending {
+		return errors.New("expected -window and a -max-ahead between the window and 4096")
+	}
+	if err := b.requireCheckpoint(); err != nil {
+		return err
+	}
+	b.maxAhead = lines
+	return nil
 }
 
 // No progress means a poll can roll back its empty write. A consumer
