@@ -94,15 +94,16 @@ func (d *consumer) record(phase string, began time.Time, outcome string) {
 }
 
 type consumer struct {
-	timings   *json.Encoder
-	box       *outbox
-	transport http.RoundTripper
-	target    string
-	interval  time.Duration
-	pace      senderPace
-	next      time.Time
-	lastCode  int
-	failures  int
+	finishCurrent bool
+	timings       *json.Encoder
+	box           *outbox
+	transport     http.RoundTripper
+	target        string
+	interval      time.Duration
+	pace          senderPace
+	next          time.Time
+	lastCode      int
+	failures      int
 }
 
 // Retry-After is a lower bound. During a shared outage, rotating to another
@@ -251,8 +252,24 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 			}
 			d.observe("pace", began)
 			began = time.Now()
+			parent := ctx
+			end := began.Add(attemptBudget)
+			if watch && d.finishCurrent {
+				// A planned stop can wait for one reply. Preserve a tighter
+				// outer deadline and never detach the scan or a retry.
+				if deadline, ok := ctx.Deadline(); ok && deadline.Before(end) {
+					end = deadline
+				}
+				parent = context.WithoutCancel(ctx)
+			}
+			if err := ctx.Err(); err != nil {
+				if saveErr := flush(); saveErr != nil {
+					return p, saveErr
+				}
+				return p, err
+			}
 			d.next = began.Add(d.interval)
-			attemptCtx, cancel := context.WithTimeout(ctx, 17*time.Second)
+			attemptCtx, cancel := context.WithDeadline(parent, end)
 			r := d.send(attemptCtx, e, watch)
 			replied := time.Now()
 			cancel()
@@ -395,7 +412,7 @@ func runOutbox(ctx context.Context, args []string) error {
 	var identity, base, id, file, previous, addresses, source, separate string
 	var rate, startRate, limit, window, ahead int
 	var dwell, capacityWait time.Duration
-	var watch, grouped, timings, advance bool
+	var watch, grouped, timings, advance, finishCurrent bool
 	if op == "init" || op == "ingest" {
 		fs.Func("source-id", "stable UUID of the retained input stream", func(id string) error {
 			if !validMessage(id) {
@@ -428,6 +445,7 @@ func runOutbox(ctx context.Context, args []string) error {
 			fs.IntVar(&startRate, "start-rate", 0, "initial attempts per second for adaptive pacing (zero for fixed)")
 			fs.IntVar(&rate, "rate", 20, "maximum attempts per second")
 			fs.BoolVar(&watch, "watch", false, "continue until stopped")
+			fs.BoolVar(&finishCurrent, "finish-current", false, "let the current attempt finish when stopping a watch")
 			fs.BoolVar(&advance, "advance", false, "advance the indexed source checkpoint with saved receipts")
 			fs.BoolVar(&timings, "timings", false, "emit private operation timings to stderr")
 		}
@@ -451,6 +469,9 @@ func runOutbox(ctx context.Context, args []string) error {
 	}
 	if fs.Parse(args[1:]) != nil || fs.NArg() != 0 {
 		return usage
+	}
+	if finishCurrent && !watch {
+		return errors.New("-finish-current requires -watch")
 	}
 	if op == "init" || op == "drain" || op == "rotate" {
 		target, err := destination(base)
@@ -493,7 +514,7 @@ func runOutbox(ctx context.Context, args []string) error {
 			return err
 		}
 		defer tr.CloseIdleConnections()
-		d := consumer{box: b, transport: tr, target: target, interval: pace.interval(), pace: pace}
+		d := consumer{box: b, transport: tr, target: target, interval: pace.interval(), pace: pace, finishCurrent: finishCurrent}
 		if timings {
 			d.timings = json.NewEncoder(os.Stderr)
 		}

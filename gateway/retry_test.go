@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,78 @@ import (
 	"testing/synctest"
 	"time"
 )
+
+func TestWatchFinishesOnlyTheCurrentAttempt(t *testing.T) {
+	for _, finish := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			b := groupedBox(t, "handoff")
+			_, err := b.enqueueGroup([]evidence{{uuid(1), []byte("one")}, {uuid(2), []byte("two")}})
+			check(t, err)
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			calls := 0
+			d := consumer{box: b, target: "https://receiver.invalid" + path, finishCurrent: finish}
+			d.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+				calls++
+				stop()
+				if req.Context().Err() != nil {
+					return nil, req.Context().Err()
+				}
+				if !finish {
+					t.Fatal("default no longer interrupts requests")
+				}
+				time.Sleep(250 * time.Millisecond)
+				raw, err := json.Marshal(acknowledgment{uuid(1), fingerprint([]byte("one"))})
+				check(t, err)
+				return reply(201, string(raw)), nil
+			})
+			if err := d.run(ctx, true, io.Discard); !errors.Is(err, context.Canceled) || calls != 1 {
+				t.Fatal("watch did not stop after one attempt", calls, err)
+			}
+			reopened, err := openBox(b.root)
+			check(t, err)
+			ids, err := reopened.pendingIDs()
+			check(t, err)
+			want := []string{uuid(1), uuid(2)}
+			if finish {
+				want = want[1:]
+			}
+			if !slices.Equal(ids, want) {
+				t.Fatal("wrong pending entries after shutdown", ids)
+			}
+		})
+	}
+}
+
+func TestWatchShutdownPreservesAttemptDeadline(t *testing.T) {
+	for _, budget := range []time.Duration{2 * time.Second, time.Minute} {
+		synctest.Test(t, func(t *testing.T) {
+			b := groupedBox(t, "timeout")
+			_, err := b.enqueueGroup([]evidence{{uuid(1), []byte("one")}})
+			check(t, err)
+			ctx, stop := context.WithTimeout(t.Context(), budget)
+			defer stop()
+			d := consumer{box: b, target: "https://receiver.invalid" + path, finishCurrent: true}
+			d.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+				stop()
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			})
+			at := time.Now()
+			if err := d.run(ctx, true, io.Discard); !errors.Is(err, context.Canceled) || time.Since(at) != min(budget, attemptBudget) {
+				t.Fatal("changed attempt budget", time.Since(at), err)
+			}
+			row, err := b.get(uuid(1), false)
+			check(t, err)
+			if row.State != "pending" || row.Attempts != 1 {
+				t.Fatal("unverified attempt lost or retried at shutdown")
+			}
+		})
+	}
+	if err := runOutbox(t.Context(), []string{"drain", "-finish-current"}); err == nil || err.Error() != "-finish-current requires -watch" {
+		t.Fatal("accepted one-shot drain", err)
+	}
+}
 
 func TestUnavailablePacingIsBoundedAndResets(t *testing.T) {
 	d := new(consumer)
