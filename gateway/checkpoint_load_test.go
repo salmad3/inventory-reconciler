@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -83,6 +84,7 @@ type checkpointTrace struct {
 	fold                        bool
 	folded, saves               int64
 	offers                      []sourceOffer
+	feed                        *feedWindow
 }
 
 func (p *checkpointTrace) due(i int) time.Time {
@@ -104,6 +106,7 @@ func (p *checkpointTrace) observe(s sourceStatus, now time.Time) error {
 		p.complete[i] = now.Sub(p.due(i))
 	}
 	p.last = s
+	p.feed.grant(s.Confirmed)
 	return nil
 }
 
@@ -188,6 +191,9 @@ func (p *checkpointTrace) send(ctx context.Context) error {
 	defer f.Close()
 	in := bufio.NewReaderSize(f, 2*maxBody)
 	cmd := p.command(ctx, "ingest", "-source-id", p.source, "-window", "4", "-wait", "500ms", "-capacity-wait", "45s")
+	if p.feed != nil {
+		cmd.Args = append(cmd.Args, "-max-ahead", strconv.Itoa(p.feed.limit))
+	}
 	pipe, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -196,14 +202,17 @@ func (p *checkpointTrace) send(ctx context.Context) error {
 		return err
 	}
 	for i := range p.rows {
+		due := p.due(i)
+		if err = waitUntil(ctx, due); err != nil {
+			break
+		}
+		if err = p.feed.wait(ctx, i+1); err != nil {
+			break
+		}
 		var line []byte
 		if line, err = in.ReadSlice('\n'); err != nil {
 			break
 		}
-		if err = waitUntil(ctx, p.due(i)); err != nil {
-			break
-		}
-		due := p.due(i)
 		began := time.Now()
 		if _, err = pipe.Write(line); err != nil {
 			break
@@ -243,7 +252,7 @@ func (p *checkpointTrace) produce(ctx context.Context, killAt time.Duration) err
 	}
 	err := p.send(ctx)
 	var exit *exec.ExitError
-	if errors.As(err, &exit) && exit.ExitCode() == 75 {
+	if errors.Is(err, errFeedStalled) || (errors.As(err, &exit) && exit.ExitCode() == 75) {
 		// Audit a second pass without turning a missed capacity deadline green.
 		p.timeouts++
 		return p.send(ctx)
@@ -372,6 +381,9 @@ func (d *service) measureCheckpoints(t *testing.T, p stage, ids []string, messag
 	for i, dir := range ids {
 		src := sources[i]
 		src.fold = modeFlag == "1"
+		window, err := newFeedWindow(os.Getenv("LOAD_MAX_AHEAD"))
+		check(t, err)
+		src.feed = window
 		init := src.command(t.Context(), "init", "-source-id", src.source, "-grouped", "-identity", dir, "-to", "https://"+d.addr)
 		if d.storage.volume == "isolated" {
 			init.Args = append(init.Args, "-separate-from", d.storage.source)
@@ -509,7 +521,14 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 	var folded, saves int64
 	var timingErr error
 	var earlyStamps int
+	var feedPeak, stalls int
+	var longest time.Duration
 	for _, src := range sources {
+		if w := src.feed; w != nil {
+			feedPeak = max(feedPeak, w.peak)
+			stalls += w.stalls
+			longest = max(longest, w.longest)
+		}
 		folded += src.folded
 		saves += src.saves
 		restarts += src.restarts
@@ -584,6 +603,9 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 	result["reply_backlog"] = observedBacklog(p, reply)
 	result["receipt_p99_ms"] = percentile(reply, .99)
 	result["early_journal_stamps"] = earlyStamps
+	if w := sources[0].feed; w != nil {
+		result["source_window"] = map[string]int64{"limit": int64(w.limit), "peak": int64(feedPeak), "waits": int64(stalls), "longest_wait_ms": longest.Milliseconds()}
+	}
 	if os.Getenv("LOAD_TIMINGS") == "1" {
 		phases := phaseSummary(t, senders, start, p.seconds)
 		result["receipt_checkpoint"] = sources[0].fold

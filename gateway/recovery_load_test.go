@@ -92,7 +92,15 @@ func TestRecoverInterruptedCheckpoint(t *testing.T) {
 	if before.Observed != 90 || before.Receipts != 92 || before.StoredPending != 1 || before.QueuedOnly != 1 || before.SourceOnly != 2 {
 		t.Fatalf("misclassified interrupted deliveries: %+v", before)
 	}
+	// This producer must replay from byte zero with only four credits.
+	// Without a concurrent observer the fifth line would never be offered.
+	window, err := newFeedWindow("4")
+	check(t, err)
+	srcs[11].feed = window
 	d.replayRetained(t, srcs, senders)
+	if window.peak > window.limit || window.through.Load() != 6 {
+		t.Fatal("did not recover the full bounded source")
+	}
 	after := d.inventoryAtStop(t, srcs, senders)
 	if after.Receipts != plan.rate || after.StoredPending+after.QueuedOnly+after.SourceOnly != 0 {
 		t.Fatalf("incomplete recovery: %+v", after)
@@ -191,11 +199,19 @@ func (d *service) replayRetained(t *testing.T, srcs []*checkpointTrace, senders 
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 240*time.Second)
 	defer cancel()
-	done := make(chan error, len(srcs))
+	done := make(chan error, 2*len(srcs))
+	workers := len(srcs)
 	for _, s := range senders {
 		s.start(t, d)
 	}
 	for _, src := range srcs {
+		if src.feed != nil {
+			// A bounded producer needs progress while replaying the file.
+			workers++
+			go func() { done <- src.send(ctx) }()
+			go func() { done <- src.waitForReceipts(ctx) }()
+			continue
+		}
 		go func() {
 			if err := src.send(ctx); err != nil {
 				done <- err
@@ -205,7 +221,7 @@ func (d *service) replayRetained(t *testing.T, srcs []*checkpointTrace, senders 
 		}()
 	}
 	var failure error
-	for range srcs {
+	for range workers {
 		if err := <-done; err != nil && failure == nil {
 			failure = err
 			cancel()
@@ -228,10 +244,21 @@ func (p *checkpointTrace) waitForReceipts(ctx context.Context) error {
 			return err
 		}
 		var page checkpointPageResult
-		if json.Unmarshal(raw, &page) != nil || page.Source != p.source || page.Lines != int64(p.rows) || page.Bytes != p.bytes || page.Digest != p.digest {
+		if json.Unmarshal(raw, &page) != nil || page.Source != p.source {
 			return errSource
 		}
-		if page.Confirmed == page.Lines {
+		full := page.Lines == int64(p.rows)
+		if full && (page.Bytes != p.bytes || page.Digest != p.digest) {
+			return errSource
+		}
+		if p.feed != nil {
+			if err := p.observe(page.sourceStatus, time.Now()); err != nil {
+				return err
+			}
+		} else if !full {
+			return errSource
+		}
+		if full && page.Confirmed == page.Lines {
 			return nil
 		}
 		if !page.More {
