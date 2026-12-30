@@ -332,41 +332,65 @@ func observedBacklog(p stage, deltas []time.Duration) sourceBacklog {
 	return report
 }
 
+type recoverySamples struct {
+	firstWindow, lastLate, caughtUp, peak int
+}
+
 // Require a complete 15-second interval back within five seconds of the
 // arrival schedule. Late draining alone cannot satisfy this check.
-func caughtUp(p stage, complete []time.Duration, after int) (int, int) {
-	var through, peak, stable, first int
+func recoveryProgress(p stage, complete []time.Duration, after int) recoverySamples {
+	var r recoverySamples
+	var through, stable int
 	for second := 1; second <= p.seconds; second++ {
 		now := time.Duration(second) * time.Second
 		for through < second*p.rate && time.Duration(through)*time.Second/time.Duration(p.rate)+complete[through] <= now {
 			through++
 		}
-		peak = max(peak, second*p.rate-through)
-		if second <= after || through < (second-5)*p.rate {
+		r.peak = max(r.peak, second*p.rate-through)
+		if second <= after {
+			continue
+		}
+		if through < (second-5)*p.rate {
+			r.lastLate = second
 			stable = 0
 			continue
 		}
 		stable++
-		if stable == 15 && first == 0 {
-			first = second
+		if stable == 15 && r.firstWindow == 0 {
+			r.firstWindow = second
 		}
 	}
-	if stable < 15 {
-		return 0, peak
+	if stable >= 15 {
+		r.caughtUp = r.firstWindow
 	}
-	return first, peak
+	return r
 }
 
 func TestCatchUpBeforeArrivalsEnd(t *testing.T) {
 	p := stage{"checkpoint", 40, 2}
 	done := make([]time.Duration, 80)
 	done[0] = 23 * time.Second
-	if when, peak := caughtUp(p, done, 15); when != 37 || peak != 44 {
-		t.Fatal(when, peak)
+	if r := recoveryProgress(p, done, 15); r.caughtUp != 37 || r.peak != 44 {
+		t.Fatal(r)
 	}
 	done[60] = 20 * time.Second
-	if when, _ := caughtUp(p, done, 15); when != 0 {
+	if recoveryProgress(p, done, 15).caughtUp != 0 {
 		t.Fatal("credited a second backlog before drain")
+	}
+}
+
+func TestRecoveryChecksOlderArrivalsInTheFinalWindow(t *testing.T) {
+	p := stage{"checkpoint", 40, 2}
+	done := make([]time.Duration, 80)
+	// Due at 24 s, this line is outside the final 15 s of arrivals.
+	// It blocks the sample at 30 s and clears exactly at 31 s.
+	done[48] = 7 * time.Second
+	if r := recoveryProgress(p, done, 8); r.firstWindow != 23 || r.lastLate != 30 || r.caughtUp != 0 {
+		t.Fatal("missed regression after the first complete window", r)
+	}
+	done[48] = 6 * time.Second
+	if r := recoveryProgress(p, done, 8); r.lastLate != 0 || r.caughtUp != 23 {
+		t.Fatal("charged an on-time sample", r)
 	}
 }
 
@@ -564,11 +588,12 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 		t.Fatal("missing producer interruption")
 	}
 	checks := checkIndex(t, d.site, answers)
-	when, peak := caughtUp(p, complete, resumed)
+	progress := recoveryProgress(p, complete, resumed)
 	result := map[string]any{"profile": p.name, "journal": mode, "rate": p.rate, "seconds": p.seconds, "scheduled": count, "checks": checks,
 		"excluded_writer_roots": len(d.storage.exclusions),
 		"alternate_volume":      d.storage.volume, "source_on_alternate_volume": os.Getenv("LAB_SOURCE_ROOT") != "",
-		"producer_restarts": restarts, "capacity_timeouts": timeouts, "resume_s": resumed, "caught_up_s": when, "peak_prefix_lag": peak,
+		"producer_restarts": restarts, "capacity_timeouts": timeouts, "resume_s": resumed, "caught_up_s": progress.caughtUp, "peak_prefix_lag": progress.peak,
+		"first_window_s": progress.firstWindow, "last_late_s": progress.lastLate,
 		"enqueue_backlog": observedBacklog(p, accepted), "confirmation_backlog": observedBacklog(p, complete),
 		"observed_enqueue_p99_ms":      percentile(accepted, .99),
 		"observed_confirmation_p99_ms": percentile(complete, .99), "last_15s_p99_ms": percentile(complete[max(0, count-15*p.rate):], .99)}
@@ -622,7 +647,7 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 	if timeouts > 0 {
 		t.Error("producer capacity deadline exceeded before replay")
 	}
-	if p.name != "checkpoint-smoke" && when == 0 {
+	if p.name != "checkpoint-smoke" && progress.caughtUp == 0 {
 		t.Error("source did not catch up during arrivals")
 	}
 }
