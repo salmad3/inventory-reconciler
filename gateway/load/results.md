@@ -15,6 +15,31 @@ In separate tests of the [shutdown audit](README.md#after-a-drain-timeout), a lo
 | SQLite | 270 | 292 | 5 | 1 | 86 |
 | PostgreSQL | 266 | 290 | 3 | 3 | 88 |
 
+## Competing writers and source limits
+
+If one missing receipt holds up a file, [limit the producer](../README.md#resume-a-retained-source) to bound how many later lines it can queue. The time those lines spend in the file still counts toward confirmation. Every verified PostgreSQL cutover below missed the [recovery target](README.md#reading-the-checkpoint-report).
+
+Each row repeats the [four concurrent drills](#recovery-under-competing-writes) at 48 reviews per second per receiver. The table gives confirmation p99 from scheduled arrival. The planned PostgreSQL handoff ran on APFS. The sudden partition used separate filesystems for each database node. All sender journals used APFS on the same SSD. A [SQLite indexing job](#local-checks) started at second 150.
+
+| Change from previous run | Planned handoff | Sudden partition | SQLite, input on APFS | SQLite, separate input |
+| --- | ---: | ---: | ---: | ---: |
+| Control (`8cae2a3`) | 88.67 s | 68.78 s | 69.40 s | 15.53 s |
+| Separate SQLite writers | 107.07 s | 89.06 s | 15.75 s | 15.29 s |
+| Limit each source to 12 lines ahead | 125.67 s | 97.62 s | 15.95 s | 15.75 s |
+| Raise SQLite commit wait from 5 to 25 ms | 110.99 s | 82.45 s | 15.72 s | 15.87 s |
+| Move the indexing job to its own filesystem | 122.99 s | Unverified | 15.44 s | 15.40 s |
+| Repeat after fixing the audit | 103.50 s | 77.91 s | 15.62 s | 15.58 s |
+
+In the control, one SQLite writer shared APFS with the queues. The other shared the original primary’s filesystem in the partition drill. Each writer then moved to its own journaled HFS+ image. Competing disk traffic varied across runs. The [placement checks](README.md#separate-storage) cannot establish the benefit of independent drives.
+
+In the first run with the 12-line limit, the slowest 144 reviews in the partition drill waited an average of 93.32 s before the driver tried to send each line to the producer. The producer then took 3.28 s on average to record the enqueue after handoff, down from 81.22 s. The last HTTP request averaged 0.25 s. At the peak, 4,334 scheduled reviews still lacked a visible enqueue.
+
+With the longer [commit wait](../README.md#commit-waiting-reviews-together), the SQLite receivers logged 3,909 commits for 14,400 reviews, down from 6,840. The PostgreSQL receivers still had 2,773 and 1,876 reviews awaiting confirmation when arrivals stopped.
+
+During the fifth partition drill, PostgreSQL closed the idle transaction while the verifier rebuilt evidence from the input files. The [verifier](workload.py) now reads deliveries, movements and counts in one snapshot and releases it before processing the files. The original run remains unverified.
+
+The repeat verified all 43,200 receipts and both replicas without a producer timeout. Both SQLite runs met the recovery target. The planned handoff took another 28.46 s to drain and the sudden partition took 18.63 s. Of 48 HTTP 503 responses, 29 fell in the five-second interval containing the disconnection, five accompanied canceled statements and 14 fell in the interval when replay paused.
+
 ## Checkpoint writes and cutover recovery
 
 A PostgreSQL cutover at 48 reviews per second met the [recovery target](README.md#reading-the-checkpoint-report) at second 237 when it ran alone. Confirmation p99 was 9.72 s overall and 1.73 s for the final 15 seconds. Despite six HTTP 503 responses during disconnection, all 14,400 receipts matched the input and replica.

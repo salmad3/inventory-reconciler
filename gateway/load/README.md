@@ -67,6 +67,8 @@ By default, `checkpoint-cutover` severs the client and replication connections t
 
 The driver syncs 16 private [source files](../README.md#resume-a-retained-source) before timing begins. Set `OUTBOX_RATE` from 16 to 160 reviews per second across all sources. Each producer uses a four-entry window, a 500 ms group wait and a 45-second capacity budget. Each consumer can make up to 40 attempts per second.
 
+Set `LOAD_MAX_AHEAD=12` to pause each source 12 lines beyond the last consecutive receipt the observer verified. The driver also sets [`ingest -max-ahead`](../README.md#resume-a-retained-source) to the same limit. Choose 4 to 4096 lines per source or leave the variable unset. A 45-second wait for checkpoint progress counts as a capacity timeout.
+
 The driver discards producer output, kills eight producers and verifies that each has a partial checkpoint. It reopens their files from the beginning. Overdue lines are available immediately and the original arrival clock keeps running.
 
 | Profile | Arrivals | Interruption |
@@ -90,6 +92,14 @@ export LAB_STORAGE_ROOT=/mnt/writer/data
 
 Omit `LAB_SOURCE_ROOT` to keep the input files on the default temporary filesystem. For replicated PostgreSQL also set `LAB_STANDBY_ROOT` and `LAB_CASCADE_ROOT` to two more private directories on separate filesystems. The driver checks every pair before taking measurements. It binds each queue to its source directory. The SQLite gateway checks both the input and sender directories before each dispatch.
 
+When running SQLite alongside other writers, list their private data directories in the SQLite process environment. Include any standby that could take over.
+
+```sh
+export LAB_WRITER_EXCLUDES=/mnt/primary/data:/mnt/standby/data:/mnt/cascade/data
+```
+
+The SQLite drill refuses to start if its receiver shares a filesystem with a listed directory. It checks the directories again on restart and before dispatch. `excluded_writer_roots` reports how many directories you supplied.
+
 Use disk-backed mounts and confirm the physical layout independently. A device number can distinguish two mounted disk images that compete for the same drive. Keep the sender journals on storage with predictable sync times.
 
 ### Reading the checkpoint report
@@ -104,11 +114,15 @@ The driver uses a monotonic clock for arrivals and observations. It reads the wa
 
 `lines_advanced_by_sender` counts lines the consumer verified between polls. `checkpoint_poll_writes` counts polls that committed a new position. An idle poll still syncs the journal. Neither count measures physical writes.
 
+With `LOAD_MAX_AHEAD`, compare `source_window.peak` (the largest lead for one source) with `limit`. The report sums `waits` across sources and gives the longest individual wait in `longest_wait_ms`. Check `enqueue_backlog` too. Reviews waiting in the input files still count toward [confirmation latency](results.md#competing-writers-and-source-limits).
+
 Each backlog includes `floor_p99_ms`, the [lower bound](../tail_test.go) on its p99 given the peak number waiting and the arrival rate. If the enqueue floor alone exceeds the confirmation target, the run has already missed it. Later retries can recover receipts but cannot erase that wait.
 
 If `before_journal_mean_ms` dominates and `enqueue_backlog` keeps growing, check the [retained inputs and storage placement](results.md#checkpoint-writes-and-cutover-recovery). Keep the original arrival clock running. Move competing writers off the device or reduce concurrent producers, then repeat at the same arrival rate before increasing queue capacity.
 
-For the long runs, each sample must cover every review older than five seconds for 15 consecutive seconds after service returns. The final 15 samples must also pass. `caught_up_s` gives the end of the first qualifying interval, or zero on failure. This test threshold distinguishes [recovery under load](results.md#source-checkpoints) from an eventual drain. The short smoke test checks correctness only.
+For the long runs, each sample must cover every review older than five seconds for 15 consecutive seconds after service returns. The final 15 samples must also pass. `caught_up_s` gives the end of the first qualifying interval, or zero on failure. The short smoke test checks correctness only.
+
+If `caught_up_s` is zero, check `first_window_s` for an earlier qualifying interval and `last_late_s` for the last missed sample after service returned. Zero means no such interval or miss. A review due before the final 15 seconds can still block [recovery](results.md#source-checkpoints) even when the final arrival cohort has a low p99.
 
 ### After a drain timeout
 

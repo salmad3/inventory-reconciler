@@ -373,6 +373,10 @@ private/gateway outbox checkpoint -dir "$queue" -advance
 
 Each call checks the previous boundary receipt at `checked_after`, then examines up to 128 more lines. It saves progress through consecutive receipts and stops at the first gap. If `page_full` is true, poll again to examine the next page. A false value can also mean a review is still pending. Older source queues support only the full check.
 
+If line 3 stalls, later receipts free slots in the pending window. To limit how far the producer can go past that gap, add `-max-ahead 12` to the `ingest` command on every start. With two consecutive receipts saved in the checkpoint, the producer can queue through line 14. Line 15 waits for the checkpoint to move.
+
+Use an indexed source queue and set `-window` explicitly. Set `-max-ahead` at least as high as the window and at most 4096. Omitting it or setting it to zero disables this extra limit. Keep polling with `checkpoint -advance`. A full check alone leaves the saved position unchanged. If the capacity wait expires, the producer exits with status 75. Retain the file and check for a stalled poll or a missing receipt before restarting.
+
 For frequent polling on an indexed source queue, add `-advance` to `outbox drain`. The consumer saves each group of receipts and checks up to 128 consecutive lines in the same transaction. If an earlier receipt is missing, the consumer saves later receipts and stops advancing at the gap. A damaged checkpoint aborts the entire write.
 
 Keep polling with `checkpoint -advance`. The consumer can move `checked_after` ahead of the previous poll. An idle poll still verifies the boundary and syncs the journal. In a [paired test](load/results.md#checkpoint-frequency), only the default mode met the recovery target. Compare [writes and latency](load/README.md#reading-the-checkpoint-report) on your storage before enabling this option.
