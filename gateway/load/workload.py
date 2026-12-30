@@ -99,6 +99,46 @@ def ensure(ok):
         raise ValueError("delivery verification failed")
 
 
+def read_index(db):
+    def unique(cursor):
+        items = set()
+        for item in cursor:
+            ensure(item not in items)
+            items.add(item)
+        return items
+
+    ledger = {}
+    for token, digest, receipt, review, outcome, reasons in db.execute(
+        "SELECT token,digest,receipt,review,outcome,reasons FROM deliveries"
+    ):
+        ensure(token not in ledger)
+        ledger[token] = digest, receipt, review, outcome, set(json.loads(reasons))
+    rows = unique(
+        db.execute("SELECT event,line,review,detail,voided FROM observations")
+    )
+    slots = unique(db.execute("SELECT slot,review FROM counts"))
+    return ledger, rows, slots
+
+
+def snapshot(root):
+    # Rebuilding the source evidence can exceed the idle transaction timeout.
+    # Read the related tables together, then release the database first.
+    from inventory_core.receiver import admin
+
+    if (root / "postgres.json").exists():
+        with closing(postgres(root)) as session, session.transaction(False) as db:
+            return read_index(db)
+    # A killed writer may leave a hot rollback journal. Use the same
+    # recovery check as startup before opening the independent reader.
+    ensure(admin(root, "check") == {"status": 200})
+    with closing(
+        sqlite3.connect((root / "index.db").as_uri() + "?mode=ro", uri=True)
+    ) as db:
+        db.execute("BEGIN")
+        ensure(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)])
+        return read_index(db)
+
+
 def verify(root, peers, source, *, interrupted=False):
     from inventory_core.receiver import admin
 
@@ -107,24 +147,11 @@ def verify(root, peers, source, *, interrupted=False):
     def tag(*fields):
         return hmac.digest(key, b"inventory-v1\0" + compact(fields), "sha256").hex()
 
-    if (root / "postgres.json").exists():
-        db = postgres(root).connect()
-        db.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-    else:
-        # A killed writer may leave a hot rollback journal. Use the same
-        # recovery check as startup before opening the independent reader.
-        ensure(admin(root, "check") == {"status": 200})
-        db = sqlite3.connect((root / "index.db").as_uri() + "?mode=ro", uri=True)
-        ensure(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)])
-    ledger = {
-        t: (d, r, v, o, set(json.loads(c)))
-        for t, d, r, v, o, c in db.execute(
-            "SELECT token,digest,receipt,review,outcome,reasons FROM deliveries"
-        )
-    }
+    ledger, rows, slots = snapshot(root)
     replies = json.loads((source / "answers").read_bytes())
     counts = Counter()
-    rows, slots, voids = set(), set(), set()
+    counts["movements"] = len(rows)
+    voids = set()
     events = defaultdict(set)
     outcomes = {}
     with (source / "messages").open("rb") as stream:
@@ -151,25 +178,22 @@ def verify(root, peers, source, *, interrupted=False):
             outcomes[rid] = (outcome, codes)
             data = json.loads(raw)
             slot = tag("window", data["scope"])
-            slots.add((slot, rid))
+            ensure((slot, rid) in slots)
+            slots.remove((slot, rid))
             for row in data["records"]:
                 event = tag("event", "load", row["event"])
                 ref = tag("line", "load", row["line"])
                 void = row["state"] == "void"
                 detail = tag("detail", slot, int(row["delta"]) * 10**9, row["at"])
-                rows.add((event, ref, rid, detail, int(void)))
+                movement = (event, ref, rid, detail, int(void))
+                ensure(movement in rows)
+                rows.remove(movement)
                 events[event].add(rid)
                 if void:
                     voids.add(event)
                     ensure("void_event" in codes)
     ensure(not ledger and (interrupted or counts["acknowledged"] > 0))
-    counts["movements"] = len(rows)
-    for item in db.execute("SELECT event,line,review,detail,voided FROM observations"):
-        rows.remove(item)
-    for item in db.execute("SELECT slot,review FROM counts"):
-        slots.remove(item)
     ensure(not rows and not slots)
-    db.close()
 
     expected = set()
     allowed = defaultdict(set)

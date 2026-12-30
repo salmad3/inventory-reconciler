@@ -6,7 +6,7 @@ import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -254,6 +254,23 @@ os._exit(10)
             verify(self.root, 1, source)
         self.assertEqual(json.loads(result.getvalue())["acknowledged"], 1)
         self.assertEqual(self.count(), (1, 1))
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("DELETE FROM observations")
+        with self.assertRaisesRegex(ValueError, "delivery verification failed"):
+            verify(self.root, 1, source)
+
+    def test_load_snapshot_rejects_duplicate_rows(self):
+        from gateway.load.workload import read_index
+
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute(
+                "CREATE TABLE deliveries(token,digest,receipt,review,outcome,reasons)"
+            )
+            db.execute("CREATE TABLE observations(event,line,review,detail,voided)")
+            db.execute("CREATE TABLE counts(slot,review)")
+            db.execute("INSERT INTO counts VALUES ('one','a'), ('one','a')")
+            with self.assertRaisesRegex(ValueError, "delivery verification failed"):
+                read_index(db)
 
     def test_recover_an_interrupted_writer_before_lookup_and_preflight(self):
         first = self.send(self.data)

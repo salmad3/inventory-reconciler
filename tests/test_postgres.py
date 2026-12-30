@@ -5,7 +5,7 @@ import json
 import os
 import shutil
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
@@ -88,6 +88,30 @@ class Postgres(TestCase):
 
     def send(self, pair):
         return receive(self.root, PIN, *pair)
+
+    def test_load_audit_releases_snapshot_before_recomputing_evidence(self):
+        from gateway.load import workload
+
+        source = self.root / "input"
+        source.mkdir(mode=0o700)
+        workload.generate(self.root, 1, 1, source)
+        provision(source / "answers", [""])
+        session = self.enterContext(closing(Session(self.config)))
+        session.connect()
+        compact = workload.compact
+
+        def check_closed(fields):
+            self.assertTrue(session.conn is None or session.conn.closed)
+            return compact(fields)
+
+        with (
+            patch.object(workload, "postgres", return_value=session),
+            patch.object(workload, "compact", side_effect=check_closed) as encode,
+            redirect_stdout(io.StringIO()) as result,
+        ):
+            workload.verify(self.root, 1, source, interrupted=True)
+        encode.assert_called()
+        self.assertEqual(json.loads(result.getvalue())["uncommitted"], 1)
 
     def test_wait_samples_distinguish_log_flushes_and_relation_growth(self):
         events = """WITH pg_stat_activity AS (
