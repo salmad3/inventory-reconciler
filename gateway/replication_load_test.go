@@ -224,6 +224,8 @@ func TestHandlerTimesExcludeInterruptedLogWrites(t *testing.T) {
 // only named actions and never takes a path to an operator database.
 type failoverLab struct {
 	planned         bool
+	drain           bool
+	fenceAfter      time.Time
 	input           io.WriteCloser
 	output          *json.Decoder
 	other           *service
@@ -409,13 +411,46 @@ func plannedHandoff(profile, value string) (bool, error) {
 	return true, nil
 }
 
+func drainHandoff(planned bool, raw string) (bool, error) {
+	if raw == "" || raw == "0" {
+		return false, nil
+	}
+	if raw != "1" || !planned {
+		return false, errors.New("LAB_DRAIN_HANDOFF=1 requires LAB_WAL_HANDOFF=1")
+	}
+	return true, nil
+}
+
+func TestSenderDrainRequiresPlannedHandoff(t *testing.T) {
+	for _, planned := range []bool{false, true} {
+		for _, raw := range []string{"", "0", "1", "true"} {
+			want := planned && raw == "1"
+			invalid := (raw == "1" && !planned) || raw == "true"
+			if got, err := drainHandoff(planned, raw); got != want || (err != nil) != invalid {
+				t.Fatal(planned, raw, got, err)
+			}
+		}
+	}
+}
+
 func (l *failoverLab) intervene(t *testing.T, d *service, senders []*loadSender, action string, start time.Time) {
 	t.Helper()
+	if l.drain && action == "isolate" {
+		l.intervene(t, d, senders, "drain", start)
+	}
+	if l.drain && action == "fence" {
+		if l.fenceAfter.IsZero() {
+			t.Fatal("missing planned disconnection")
+		}
+		check(t, waitUntil(t.Context(), l.fenceAfter))
+	}
 	begin := time.Since(start)
 	if action == "isolate" && l.planned {
 		action = "handoff"
 	}
 	switch action {
+	case "drain":
+		drainWatches(t, senders)
 	case "first_down":
 		d.stop(t, true)
 	case "first_up":
@@ -426,6 +461,10 @@ func (l *failoverLab) intervene(t *testing.T, d *service, senders []*loadSender,
 		l.other.start(t)
 	case "pause", "resume", "wal_cut", "ack_cut", "heal", "isolate", "handoff":
 		l.change(t, action)
+		if l.drain && action == "handoff" {
+			// Finishing a current POST must not shorten the isolation.
+			l.fenceAfter = time.Now().Add(6 * time.Second)
+		}
 	case "fence":
 		l.verifyCandidate(t, senders)
 		t.Logf("candidate holds all %d saved receipts among %d deliveries", l.confirmed, l.prePromotion)
@@ -435,6 +474,11 @@ func (l *failoverLab) intervene(t *testing.T, d *service, senders []*loadSender,
 			g.stop(t, true)
 			check(t, publish(g.site.state, "postgres.json", cfg))
 			g.start(t)
+		}
+		if l.drain {
+			for _, s := range senders {
+				s.start(t, d)
+			}
 		}
 	case "senders_down":
 		for _, s := range senders {

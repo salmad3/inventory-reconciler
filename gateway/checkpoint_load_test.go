@@ -614,6 +614,7 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 				t.Fatal("unexpected WAL handoff count")
 			}
 			result["planned_handoff"] = d.lab.planned
+			result["drained_watches"] = d.lab.drain
 			result["partition_checks"] = d.lab.partitionChecks
 			result["confirmed_before_promotion"] = d.lab.confirmed
 			result["rows_before_promotion"] = d.lab.prePromotion

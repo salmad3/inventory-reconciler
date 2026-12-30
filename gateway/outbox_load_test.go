@@ -88,6 +88,9 @@ func (s *loadSender) start(t *testing.T, d *service) {
 	if s.fold {
 		cmd.Args = append(cmd.Args, "-advance")
 	}
+	if d.lab != nil && d.lab.drain {
+		cmd.Args = append(cmd.Args, "-finish-current")
+	}
 	if s.slow && s.plan.Start > 0 {
 		cmd.Args = append(cmd.Args, "-start-rate", strconv.Itoa(s.plan.Start))
 	}
@@ -113,13 +116,18 @@ func (s *loadSender) stop(t *testing.T, kill bool) {
 	if s.cmd == nil {
 		return
 	}
+	if kill {
+		check(t, s.cmd.Process.Kill())
+	} else {
+		check(t, s.cmd.Process.Signal(syscall.SIGTERM))
+	}
+	s.waitStopped(t, kill)
+}
+
+func (s *loadSender) waitStopped(t *testing.T, kill bool) {
+	t.Helper()
 	cmd := s.cmd
 	s.cmd = nil
-	if kill {
-		check(t, cmd.Process.Kill())
-	} else {
-		check(t, cmd.Process.Signal(syscall.SIGTERM))
-	}
 	err := cmd.Wait()
 	// A killed process may have been writing a sample. Keep only complete
 	// records so a restarted sender cannot join two unrelated lines.
@@ -132,6 +140,21 @@ func (s *loadSender) stop(t *testing.T, kill bool) {
 		}
 	} else if err != nil {
 		t.Fatal("sender exited before clean shutdown", err)
+	}
+}
+
+// Ask all watches to stop before waiting for any one reply. The sources
+// continue to offer new reviews against their original arrival times.
+func drainWatches(t *testing.T, senders []*loadSender) {
+	t.Helper()
+	for _, s := range senders {
+		if s.cmd == nil {
+			t.Fatal("missing sender at planned handoff")
+		}
+		check(t, s.cmd.Process.Signal(syscall.SIGTERM))
+	}
+	for _, s := range senders {
+		s.waitStopped(t, false)
 	}
 }
 

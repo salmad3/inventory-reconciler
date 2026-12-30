@@ -522,6 +522,8 @@ func TestGatewayLoad(t *testing.T) {
 	}
 	planned, err := plannedHandoff(mode, os.Getenv("LAB_WAL_HANDOFF"))
 	check(t, err)
+	drain, err := drainHandoff(planned, os.Getenv("LAB_DRAIN_HANDOFF"))
+	check(t, err)
 	window, err := submitWindow(mode, os.Getenv("LOAD_SUBMIT_WINDOW"))
 	check(t, err)
 	replay := mode == "backlog" || mode == "pause"
@@ -548,6 +550,7 @@ func TestGatewayLoad(t *testing.T) {
 		}
 		lab = prepareReplication(t, s, partition)
 		lab.planned = planned
+		lab.drain = drain
 		journal = "replicated"
 	} else {
 		if os.Getenv("LAB_WAL_ROOT") != "" {
