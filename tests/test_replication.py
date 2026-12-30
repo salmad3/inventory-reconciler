@@ -690,6 +690,34 @@ class Streaming(TestCase):
                     lab.verify_wal()
             self.assertEqual(list(Path(parent).iterdir()), [])
 
+    def test_relocated_wal_survives_promotion_and_replay(self):
+        # CI has one volume. Exercise the real PostgreSQL lifecycle here.
+        # The placement tests above separately check the device boundary.
+        def place(lab, stack):
+            lab.wal_root = Path(stack.enter_context(TemporaryDirectory()))
+            lab.wal_device = lab.wal_root.stat().st_dev
+
+        with (
+            patch.object(Lab, "redirect", place),
+            temporary_cluster() as lab,
+        ):
+            self.assertEqual(set(lab.wal_dirs), {"alpha", "bravo", "charlie"})
+            for node in lab.wal_dirs:
+                link = lab.volume(node) / "db" / "pg_wal"
+                self.assertEqual(link.readlink(), lab.wal_path(node))
+            root, body, _, config, _ = self.reviewer(lab)
+
+            def send():
+                return handle(root, io.BytesIO(f"{PIN} {MESSAGE}\n".encode() + body))
+
+            saved = send()
+            self.assertEqual(saved["status"], 201)
+            lab.fence()
+            lab.promote()
+            provision(config, lab.config())
+            self.assertEqual(send(), saved | {"status": 200})
+            self.assertEqual(lab.compare(), 1)
+
     def test_isolated_drill_rejects_reused_database_storage(self):
         with TemporaryDirectory() as parent, ExitStack() as stack:
             lab = Lab(Path(parent))
