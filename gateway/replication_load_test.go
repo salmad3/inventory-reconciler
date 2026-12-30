@@ -232,6 +232,7 @@ type failoverLab struct {
 	blockedStarts   int
 	partitionChecks map[string]int
 	walSync         string
+	separateWAL     bool
 	bufferMB        int
 	primarySetupMS  int
 	linkTimeouts    int
@@ -288,12 +289,14 @@ func (l *failoverLab) change(t *testing.T, command string) (json.RawMessage, int
 		LinkTimeouts    int            `json:"link_timeouts"`
 		BufferMB        int            `json:"buffer_mb"`
 		WALSync         string         `json:"wal_sync_method"`
+		SeparateWAL     bool           `json:"separate_wal"`
 	}
 	check(t, l.output.Decode(&message))
 	l.blockedStarts = message.Blocked
 	l.partitionChecks = message.PartitionChecks
 	l.bufferMB = message.BufferMB
 	l.walSync = message.WALSync
+	l.separateWAL = message.SeparateWAL
 	l.primarySetupMS = message.PrimarySetupMS
 	l.linkTimeouts = message.LinkTimeouts
 	l.waits = message.Waits
@@ -308,6 +311,10 @@ func (l *failoverLab) checkReplica(t *testing.T, count int, report map[string]an
 		t.Fatal("replicated count mismatch")
 	}
 	report["replica_rows"] = replicated
+	if l.separateWAL != (os.Getenv("LAB_WAL_ROOT") != "") {
+		t.Fatal("WAL placement disagrees with configuration")
+	}
+	report["separate_wal"] = l.separateWAL
 	if os.Getenv("LOAD_TIMINGS") == "1" {
 		if len(l.waits) == 0 {
 			t.Fatal("missing writer wait samples")

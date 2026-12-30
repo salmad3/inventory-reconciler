@@ -641,6 +641,55 @@ class Streaming(TestCase):
             self.assertEqual(lab.storage, {})
             self.assertEqual(list(Path(parent).iterdir()), [other])
 
+    def test_wal_root_rejects_aliases_and_shared_data_volume(self):
+        with TemporaryDirectory() as parent, ExitStack() as stack:
+            base = Path(parent)
+            lab = Lab(base)
+            private = base / "private"
+            private.mkdir(mode=0o700)
+            link = base / "link"
+            link.symlink_to(private)
+            for path in (".", str(private), str(link), str(private / "..")):
+                with (
+                    self.subTest(path=path),
+                    patch.dict(os.environ, LAB_STORAGE="", LAB_WAL_ROOT=path),
+                    self.assertRaises(ValueError),
+                ):
+                    lab.redirect(stack)
+            self.assertFalse(list(private.iterdir()))
+            self.assertEqual(lab.storage, {})
+
+    def test_external_wal_is_private_and_pinned_per_node(self):
+        with TemporaryDirectory() as base, TemporaryDirectory() as parent:
+            lab = Lab(Path(base))
+            # Simulate only the data volume's device ID in the directory check.
+            lab.root = Mock()
+            lab.root.stat.return_value.st_dev = -1
+            with (
+                ExitStack() as stack,
+                patch.dict(os.environ, LAB_STORAGE="", LAB_WAL_ROOT=parent),
+            ):
+                lab.redirect(stack)
+                lab.root = Path(base)
+                paths = []
+                for node in ("alpha", "bravo", "charlie"):
+                    wal = lab.wal_path(node)
+                    self.assertTrue(wal.is_relative_to(parent))
+                    self.assertFalse(os.path.lexists(wal))
+                    data = lab.volume(node) / "db"
+                    data.mkdir(parents=True)
+                    wal.mkdir(mode=0o700)
+                    (data / "pg_wal").symlink_to(wal)
+                    lab.pin_wal(node)
+                    paths.append(wal)
+                self.assertEqual(len(set(paths)), 3)
+                lab.verify_wal()
+                paths[1].rename(paths[1].with_suffix(".old"))
+                paths[1].mkdir(mode=0o700)
+                with self.assertRaisesRegex(RuntimeError, "WAL"):
+                    lab.verify_wal()
+            self.assertEqual(list(Path(parent).iterdir()), [])
+
     def test_isolated_drill_rejects_reused_database_storage(self):
         with TemporaryDirectory() as parent, ExitStack() as stack:
             lab = Lab(Path(parent))

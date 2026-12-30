@@ -234,6 +234,9 @@ class Lab:
         self.active = set()
         self.fenced = None
         self.storage = {}
+        self.wal_root = None
+        self.wal_device = None
+        self.wal_dirs = {}
         self.monitor = WaitSampler(self)
         self.ports = {}
         for node in NODES:
@@ -262,11 +265,11 @@ class Lab:
     def redirect(self, temporary):
         # Paths are freshly created children. Never open a caller's data directory.
         mode = os.environ.get("LAB_STORAGE", "")
-        if mode in ("", "senders"):
-            return
         # The cascading node stays on the default filesystem in split
         # mode. After promotion it must still be separate from bravo.
         nodes = {
+            "": (),
+            "senders": (),
             "bootstrap": ("bootstrap",),
             "writer": ("alpha",),
             "candidate": ("bravo",),
@@ -280,14 +283,15 @@ class Lab:
         }.get(mode)
         if nodes is None:
             raise ValueError("unknown storage selection")
-        roots = [(Path(os.environ["LAB_STORAGE_ROOT"]), nodes)]
+        roots = [(Path(os.environ["LAB_STORAGE_ROOT"]), nodes)] if nodes else []
         if mode in ("split", "split-all", "isolated"):
             roots.append((Path(os.environ["LAB_STANDBY_ROOT"]), ("bravo",)))
         if mode == "isolated":
             roots.append((Path(os.environ["LAB_CASCADE_ROOT"]), ("charlie",)))
         # Validate all destinations before creating any node.
         devices = {self.root.stat().st_dev}
-        for base, _ in roots:
+        placed = set()
+        for base, names in roots:
             st = base.lstat()
             if (
                 not base.is_absolute()
@@ -298,12 +302,71 @@ class Lab:
             ):
                 raise ValueError("provide a private parent on a separate filesystem")
             devices.add(st.st_dev)
+            placed.update(names)
+        if raw := os.environ.get("LAB_WAL_ROOT"):
+            base = Path(raw)
+            st = base.lstat()
+            data_devices = devices.copy()
+            if placed.issuperset(NODES):
+                data_devices.remove(self.root.stat().st_dev)
+            if (
+                not base.is_absolute()
+                or ".." in base.parts
+                or not stat.S_ISDIR(st.st_mode)
+                or st.st_uid != os.geteuid()
+                or st.st_mode & 0o077
+                or st.st_dev in data_devices
+            ):
+                raise ValueError(
+                    "provide a private WAL parent separate from every data volume"
+                )
+            self.wal_root = Path(
+                temporary.enter_context(
+                    tempfile.TemporaryDirectory(prefix="inv-wal-", dir=base)
+                )
+            )
+            self.wal_device = st.st_dev
         for base, names in roots:
             for name in names:
                 folder = temporary.enter_context(
                     tempfile.TemporaryDirectory(prefix="inv-" + name + "-", dir=base)
                 )
                 self.storage[name] = Path(folder)
+
+    def wal_path(self, node):
+        return self.wal_root / node
+
+    def pin_wal(self, node):
+        if self.wal_root is None:
+            return
+        target = self.wal_path(node)
+        info = target.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_dev != self.wal_device
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+        ):
+            raise RuntimeError("unsafe WAL directory")
+        self.wal_dirs[node] = info
+        self.verify_wal()
+
+    def verify_wal(self):
+        for node, original in self.wal_dirs.items():
+            target = self.wal_path(node)
+            info = target.lstat()
+            if (
+                not os.path.samestat(info, original)
+                or info.st_mode & 0o077
+                or info.st_uid != os.geteuid()
+            ):
+                raise RuntimeError("WAL directory replaced")
+            if node == "alpha" and self.fenced is not None:
+                # The fence has detached the former writer's data directory.
+                continue
+            link = self.volume(node) / "db" / "pg_wal"
+            if not link.is_symlink() or link.readlink() != target:
+                raise RuntimeError("unexpected WAL target")
 
     @staticmethod
     def initialize(command, root, timeout):
@@ -487,7 +550,7 @@ class Lab:
         if any(os.path.lexists(d) for d in (first, second)):
             raise RuntimeError("replica directory already exists")
         # Keep filesystem metadata updates off the replication connection.
-        # This disposable primary has no external tablespaces or WAL mount.
+        # The tar backup fetches the log even when the primary uses --waldir.
         archive = self.root / "seed"
         self.run(
             self.bin / "pg_basebackup",
@@ -522,6 +585,20 @@ class Lab:
         self.run("/bin/cp", "-cR" if clone else "-R", first, second)
         self.run(self.bin / "initdb", "--sync-only", "-D", second)
         self.run(*verify, second)
+        if self.wal_root is not None:
+            # Relocate only unopened, verified copies. Keep the original
+            # outside PGDATA until cleanup and verify the linked image too.
+            for node, data in zip(NODES[1:], (first, second), strict=True):
+                source = data / "pg_wal"
+                target = self.wal_path(node)
+                if os.path.lexists(target) or not stat.S_ISDIR(source.lstat().st_mode):
+                    raise RuntimeError("unexpected replica WAL directory")
+                self.run("/bin/cp", "-R", source, target)
+                self.run("/usr/bin/diff", "-qr", source, target)
+                source.rename(data.parent / "seed-wal")
+                source.symlink_to(target)
+                self.run(self.bin / "initdb", "--sync-only", "-D", data)
+                self.run(*verify, data)
 
     def seed_primary(self, data):
         if os.path.lexists(data):
@@ -539,6 +616,7 @@ class Lab:
                 self.bin / "initdb",
                 "-D",
                 src,
+                *(["--waldir", self.wal_path("alpha")] if self.wal_root else []),
                 "--auth-local=peer",
                 "--auth-host=scram-sha-256",
                 "--data-checksums",
@@ -589,6 +667,7 @@ class Lab:
             self.primary_ms = round(elapsed * 1000)
         else:
             (data / "standby.signal").touch()
+        self.pin_wal(name)
         opts = f"""
 listen_addresses = '127.0.0.1'
 port = {self.ports[name]}
@@ -854,6 +933,7 @@ log_parameter_max_length_on_error = 0
     def fence(self):
         if self.primary != "alpha" or "alpha" not in self.active:
             raise RuntimeError("expected the initial writer")
+        self.verify_wal()
         if self.partitions:
             self.link.verify_isolation()
             fence = self.controller
@@ -926,6 +1006,7 @@ log_parameter_max_length_on_error = 0
             or self.fenced is None
         ):
             raise RuntimeError("fence the writer first")
+        self.verify_wal()
         self.wait_candidate()
         if self.partitions:
             self.link.verify_isolation()
@@ -941,6 +1022,7 @@ log_parameter_max_length_on_error = 0
     def compare(self):
         import psycopg
 
+        self.verify_wal()
         self.converge()
         if self.fenced is not None:
             self.fenced.verify()
@@ -1036,6 +1118,8 @@ def main():
                 samples = lab.monitor.finish()
             count = actions[action]()
             response = {"config": lab.config(), "rows": count}
+            if action == "compare":
+                response["separate_wal"] = lab.wal_root is not None
             if lab.partitions and action == "compare":
                 lab.link.verify_isolation()
                 response["partition_checks"] = lab.checks

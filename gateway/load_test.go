@@ -550,6 +550,9 @@ func TestGatewayLoad(t *testing.T) {
 		lab.planned = planned
 		journal = "replicated"
 	} else {
+		if os.Getenv("LAB_WAL_ROOT") != "" {
+			t.Fatal("LAB_WAL_ROOT requires a replicated drill")
+		}
 		journal = loadJournal(t, s)
 	}
 	storage.exclusions, err = writerExclusions(s.state, journal, os.Getenv("LAB_WRITER_EXCLUDES"))
