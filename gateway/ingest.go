@@ -208,18 +208,20 @@ func (w *capacityWaiter) pause(ctx context.Context, resume time.Time) error {
 // Never infer that from a disk error. Sleep outside the transaction and
 // report a completed commit even if the deadline passed during its sync.
 func (w *capacityWaiter) run(ctx context.Context, write func() error) (int, error) {
+	var refusal error
 	for n := 0; ; n++ {
 		if err := ctx.Err(); err != nil {
 			return n, err
 		}
 		if n > 0 && !time.Now().Before(w.end) {
-			return n, errFull
+			return n, refusal
 		}
-		if err := write(); err != errFull {
-			return n, err
+		refusal = write()
+		if refusal != errFull && refusal != errCheckpointLimit {
+			return n, refusal
 		}
 		if !time.Now().Before(w.end) {
-			return n + 1, errFull
+			return n + 1, refusal
 		}
 		step := w.step
 		w.step = min(2*step, 200*time.Millisecond)

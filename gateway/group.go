@@ -328,7 +328,10 @@ func (b *outbox) storeSourceRows(rows []evidence, prefix bool, before sourcePref
 				return err
 			}
 			room := int64(b.maxAhead) - (mark.Lines - checked)
-			left = int(min(int64(left), max(0, room)))
+			if room <= 0 {
+				return errCheckpointLimit
+			}
+			left = int(min(int64(left), room))
 		}
 		if left < len(fresh) {
 			stop := fresh[left]

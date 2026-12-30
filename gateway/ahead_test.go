@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"strings"
 	"testing"
+	"time"
 )
 
 // Even with one held entry the ordinary pending count can stay at one
@@ -33,6 +36,24 @@ func TestSourceLimitCountsReceiptsBeyondAGap(t *testing.T) {
 	confirmLine(t, b, 1)
 	check(t, feed(t, b, data, io.Discard))
 	expectCursor(t, b, data, 3)
+}
+
+func TestSourceLimitExplainsAnEmptyQueueAtCapacity(t *testing.T) {
+	b := sourceBox(t, 2)
+	check(t, b.limitAhead(2))
+	check(t, feed(t, b, sourceLines(t, 1, 2), io.Discard))
+	confirmLine(t, b, 1)
+	confirmLine(t, b, 2)
+	ids, err := b.pendingIDs()
+	check(t, err)
+	if len(ids) != 0 {
+		t.Fatal("expected an empty pending queue")
+	}
+	data := sourceLines(t, 1, 2, 3)
+	err = b.ingestSource(t.Context(), io.NopCloser(bytes.NewReader(data)), io.Discard, defaultGroupWait, 50*time.Millisecond, uuid(999))
+	if !errors.Is(err, errFull) || !strings.Contains(err.Error(), "checkpoint -advance") {
+		t.Fatal("lost checkpoint guidance at the capacity deadline", err)
+	}
 }
 
 func TestSourceLimitOnlyUsesCheckedProgress(t *testing.T) {

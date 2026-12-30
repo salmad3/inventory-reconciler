@@ -12,6 +12,17 @@ import (
 const checkpointPage = 128
 const indexedNamespace = "/source-lines-v1"
 
+// Retain the capacity exit code even if every pending slot is free.
+type checkpointLimit struct{}
+
+var errCheckpointLimit = checkpointLimit{}
+
+func (checkpointLimit) Error() string {
+	return "source limit reached. Retain the input, run checkpoint -advance and check the first unconfirmed line"
+}
+
+func (checkpointLimit) Unwrap() error { return errFull }
+
 func lineKey(line int64) []byte {
 	return binary.BigEndian.AppendUint64(nil, uint64(line))
 }
