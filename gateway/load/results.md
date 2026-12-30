@@ -15,6 +15,26 @@ In separate tests of the [shutdown audit](README.md#after-a-drain-timeout), a lo
 | SQLite | 270 | 292 | 5 | 1 | 86 |
 | PostgreSQL | 266 | 290 | 3 | 3 | 88 |
 
+## PostgreSQL log placement and handoff
+
+For a planned handoff, [let each sender finish its current request](../README.md#queue-a-review-for-durable-delivery) before disconnecting the writer. In both full trials with that stop, the planned route recorded no 503s, 429s or attempts without an HTTP status between seconds 100 and 115. In the same interval, the final sudden partition produced 15 HTTP 503s and three HTTP 429s. Another 22 attempts returned no status.
+
+The [four workloads](#competing-writers-and-source-limits) shared one SSD. Each row keeps the preceding changes. Times measure p99 from scheduled arrival to observed confirmation. Counts cover both PostgreSQL runs over the full trial. An attempt without a status can still reach the database.
+
+| Change | Planned | Sudden | HTTP 503 | HTTP 429 | No status |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Repeat the previous layout | 112.27 s | 97.66 s | 28 | 645 | 297 |
+| Separate logs from data | 48.43 s | 52.02 s | 22 | 534 | 335 |
+| Raise admission wait from 100 ms to 1 s | 133.80 s | 134.97 s | 55 | 89 | 280 |
+| Stop senders before the planned handoff | 39.41 s | 39.93 s | 13 | 27 | 282 |
+| Raise commit wait from 5 to 25 ms | 29.42 s | 28.40 s | 15 | 47 | 309 |
+
+The [placement test](README.md#separate-storage) put the PostgreSQL write-ahead logs on APFS with the sender journals. The planned cluster used one journaled HFS+ image for data files. The sudden partition used one per node. During seconds 115–180, samples showing file extension waits on the planned writer fell from 547 to 17. Mean log sync time on the other writer fell from 113 to 46 ms, then rose to 113 ms in the next trial. Host load varied.
+
+Only the final trial met the [recovery target](README.md#reading-the-checkpoint-report) on all four receivers. It verified all 43,200 receipts and both replicas. The SQLite p99s were 15.40 and 15.63 s. For the slowest 1% of PostgreSQL reviews, the largest delay came before the driver handed work to the producer. That wait averaged 23.97 s in the planned handoff and 22.50 s in the sudden partition.
+
+The first trials with a 1 s admission wait and a 25 ms commit wait each blocked one promotion. Their disconnected standbys still had 712 and 32 bytes to replay, respectively. The table omits those pairs because the planned runs then faced less competition. In a separate cluster, disconnecting within one log record reproduced the 712-byte gap. A committed marker cleared it with the link intact. Both original cutovers remain unverified.
+
 ## Competing writers and source limits
 
 If one missing receipt holds up a file, [limit the producer](../README.md#resume-a-retained-source) to bound how many later lines it can queue. The time those lines spend in the file still counts toward confirmation. Every verified PostgreSQL cutover below missed the [recovery target](README.md#reading-the-checkpoint-report).

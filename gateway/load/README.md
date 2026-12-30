@@ -65,6 +65,8 @@ To test [checkpoints written with receipts](../README.md#resume-a-retained-sourc
 
 By default, `checkpoint-cutover` severs the client and replication connections together. To exercise a [planned handoff](../recovery.md#how-the-local-fence-works) instead, run that profile separately with `LAB_WAL_HANDOFF=1`. The writer must still have a working replication connection. Check `planned_handoff` and the `handoff` event before comparing the two runs.
 
+For a coordinated stop, add `LAB_DRAIN_HANDOFF=1` to the planned run. The driver signals every [watcher](../README.md#queue-a-review-for-durable-delivery) at second 104, waits for each to finish its current attempt and then disconnects the writer. It keeps the writer isolated for at least six seconds before fencing. Watchers restart after promotion and both gateway restarts. Check `drained_watches` and the `drain` event. Arrivals continue throughout.
+
 The driver syncs 16 private [source files](../README.md#resume-a-retained-source) before timing begins. Set `OUTBOX_RATE` from 16 to 160 reviews per second across all sources. Each producer uses a four-entry window, a 500 ms group wait and a 45-second capacity budget. Each consumer can make up to 40 attempts per second.
 
 Set `LOAD_MAX_AHEAD=12` to pause each source 12 lines beyond the last consecutive receipt the observer verified. The driver also sets [`ingest -max-ahead`](../README.md#resume-a-retained-source) to the same limit. Choose 4 to 4096 lines per source or leave the variable unset. A 45-second wait for checkpoint progress counts as a capacity timeout.
@@ -91,6 +93,14 @@ export LAB_STORAGE_ROOT=/mnt/writer/data
 ```
 
 Omit `LAB_SOURCE_ROOT` to keep the input files on the default temporary filesystem. For replicated PostgreSQL also set `LAB_STANDBY_ROOT` and `LAB_CASCADE_ROOT` to two more private directories on separate filesystems. The driver checks every pair before taking measurements. It binds each queue to its source directory. The SQLite gateway checks both the input and sender directories before each dispatch.
+
+To test PostgreSQL on two drives, run the replicated command above with the default layout. Then repeat with only the [write-ahead logs](https://www.postgresql.org/docs/18/wal-internals.html) on the second drive.
+
+```sh
+export LAB_WAL_ROOT=/mnt/second-drive/wal
+```
+
+Use an absolute, owner-only directory on a filesystem separate from every database node’s data files. The lab creates a temporary directory for each node’s log under that parent. Check `separate_wal` in the report and compare [log sync times, file extension waits and confirmation latency](results.md#postgresql-log-placement-and-handoff).
 
 When running SQLite alongside other writers, list their private data directories in the SQLite process environment. Include any standby that could take over.
 
