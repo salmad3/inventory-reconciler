@@ -77,6 +77,17 @@ func (w *feedWindow) wait(ctx context.Context, line int) error {
 	}
 }
 
+func TestCapacityTimeoutRequiresProducerEvidence(t *testing.T) {
+	if !capacityTimeout(errors.Join(errors.New("producer"), errFeedStalled)) {
+		t.Fatal("missed stalled feed")
+	}
+	for _, err := range []error{nil, context.Canceled, context.DeadlineExceeded, errors.New(errFeedStalled.Error())} {
+		if capacityTimeout(err) {
+			t.Fatal("misclassified timeout", err)
+		}
+	}
+}
+
 func TestFeedWindowStopsBeforeReadingAhead(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w, err := newFeedWindow("4")

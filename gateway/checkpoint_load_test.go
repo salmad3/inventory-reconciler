@@ -245,6 +245,11 @@ func (p *checkpointTrace) send(ctx context.Context) error {
 	return err
 }
 
+func capacityTimeout(err error) bool {
+	var exit *exec.ExitError
+	return errors.Is(err, errFeedStalled) || (errors.As(err, &exit) && exit.ExitCode() == 75)
+}
+
 func (p *checkpointTrace) produce(ctx context.Context, killAt time.Duration) error {
 	if p.peer%2 == 0 {
 		deadline := p.started.Add(killAt)
@@ -270,8 +275,7 @@ func (p *checkpointTrace) produce(ctx context.Context, killAt time.Duration) err
 		}
 	}
 	err := p.send(ctx)
-	var exit *exec.ExitError
-	if errors.Is(err, errFeedStalled) || (errors.As(err, &exit) && exit.ExitCode() == 75) {
+	if capacityTimeout(err) {
 		// Audit a second pass without turning a missed capacity deadline green.
 		p.timeouts++
 		return p.send(ctx)
@@ -583,7 +587,11 @@ func (d *service) exerciseSources(t *testing.T, p stage, sources []*checkpointTr
 	}
 	workers.Wait()
 	close(failures)
+	var first error
 	for err := range failures {
+		if first == nil {
+			first = err
+		}
 		t.Error(err)
 	}
 	if resumed == 0 {
@@ -591,6 +599,11 @@ func (d *service) exerciseSources(t *testing.T, p stage, sources []*checkpointTr
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		t.Error("source drain deadline exceeded")
+		return resumed, true
+	}
+	// A second capacity timeout cancels the other producers. Keep the
+	// original failure and audit only after the route has been restored.
+	if capacityTimeout(first) && t.Context().Err() == nil {
 		return resumed, true
 	}
 	check(t, ctx.Err())

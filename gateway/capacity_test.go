@@ -212,6 +212,9 @@ func TestCapacityStreamExitAndRecovery(t *testing.T) {
 	if !errors.As(err, &exit) || exit.ExitCode() != 75 || !bytes.Contains(exit.Stderr, []byte("outbox full")) {
 		t.Fatal("wrong producer exit", err)
 	}
+	if !capacityTimeout(errors.Join(errors.New("source producer"), err)) {
+		t.Fatal("the drain audit missed a producer capacity exit")
+	}
 	var entries []entry
 	check(t, json.Unmarshal(output, &entries))
 	if len(entries) != groupSize {
