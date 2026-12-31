@@ -297,11 +297,9 @@ func (r decision) validPhase(grouped, granted bool) bool {
 	switch r.Cause {
 	case "standby_lookup", "connection_lookup":
 		return grouped && !granted && r.Status == 503
-	case "connection_prewrite", "connection_write", "connection_commit":
-		// Ungrouped PostgreSQL sessions acquire their own database locks.
-		return (!grouped || granted) && r.Status == 503
-	case "connection_verify":
-		// Replayed receipts need verification without a new writer permit.
+	case "connection_prewrite", "connection_write", "connection_commit", "connection_verify":
+		// PostgreSQL groups use database locks without the SQLite pipe
+		// permit. No disconnect stage authorizes a second dispatch.
 		return r.Status == 503
 	}
 	return true

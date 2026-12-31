@@ -243,19 +243,15 @@ func TestStandbyLookupKeepsOriginalDeadline(t *testing.T) {
 	})
 }
 
-func TestConnectionStagesPreserveOutageAndWriterEvidence(t *testing.T) {
+func TestConnectionStagesPreservePostgresOutages(t *testing.T) {
 	for _, cause := range []string{"connection_prewrite", "connection_write", "connection_commit", "connection_verify"} {
 		d := decision{Status: 503, Cause: cause}
 		if !storageOutage(d) || deliveryCause(d) != cause || !d.validPhase(true, true) || !d.validPhase(false, true) {
 			t.Errorf("lost disconnect evidence for %s", cause)
 		}
-		// A single PostgreSQL delivery uses database locks without a pipe permit.
-		if !d.validPhase(false, false) {
-			t.Errorf("rejected an ungrouped PostgreSQL failure for %s", cause)
-		}
-		// A replay can verify an existing receipt before any writer permit.
-		if d.validPhase(true, false) != (cause == "connection_verify") {
-			t.Errorf("misplaced writer permit for %s", cause)
+		// A PostgreSQL worker takes database locks in either mode.
+		if !d.validPhase(false, false) || !d.validPhase(true, false) {
+			t.Errorf("rejected a PostgreSQL failure without a pipe permit for %s", cause)
 		}
 		d.Status = 201
 		if d.validPhase(true, true) {

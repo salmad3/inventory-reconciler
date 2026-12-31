@@ -399,13 +399,21 @@ cat >/dev/null
 }
 
 func TestCommitLimitContainsDisconnectedGroup(t *testing.T) {
+	// A PostgreSQL group sends decisions without a SQLite writer permit.
+	for _, cause := range []string{"database_connection", "connection_commit"} {
+		t.Run(cause, func(t *testing.T) { checkDisconnectedGroup(t, cause) })
+	}
+}
+
+func checkDisconnectedGroup(t *testing.T, cause string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 
 	helper := filepath.Join(t.TempDir(), "worker")
 	check(t, os.WriteFile(helper, []byte(`#!/bin/sh
 for n in 1 2 3 4 5 6 7 8; do
-    printf '{"sequence":%s,"status":503,"cause":"database_connection"}\n' "$n"
+    printf '{"sequence":%s,"status":503,"cause":"`+cause+`"}\n' "$n"
 done
 cat >/dev/null
 `), 0700))
@@ -426,7 +434,7 @@ cat >/dev/null
 		for i, r := range items {
 			result := <-r.done
 			if i < limit {
-				if result.Cause != "database_connection" || result.Status != 503 || result.deferred {
+				if result.Cause != cause || result.Status != 503 || result.deferred {
 					t.Fatal("lost uncertain write", limit, i, result)
 				}
 			} else if !result.deferred || result.Status != 0 {
