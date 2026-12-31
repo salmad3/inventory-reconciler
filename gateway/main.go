@@ -45,6 +45,7 @@ func serve(ctx context.Context, args []string) error {
 	adaptive := fs.Bool("adaptive-admission", false, "adjust worker concurrency in response to slow delivery commits")
 	storage := fs.Duration("storage-wait", storageWait, "maximum wait for a recovering store (positive, up to 9s)")
 	wait := fs.Duration("admission-wait", 0, "maximum wait for a worker slot (250ms or 2s with -commit-groups)")
+	limit := fs.Int("commit-limit", maxWorkers, "maximum reviews dispatched per commit group (1 to 8)")
 	gather := fs.Duration("commit-wait", 0, "maximum wait to fill a commit group (up to 25ms)")
 	warm := fs.Int("warm-workers", 0, "initialize up to eight workers before accepting requests")
 	listen := fs.String("listen", "127.0.0.1:8443", "private IP address and port")
@@ -63,6 +64,15 @@ func serve(ctx context.Context, args []string) error {
 	}
 	if !validWaits(*groups, *wait, *gather) {
 		return errors.New("invalid admission or commit wait")
+	}
+	var explicitLimit bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "commit-limit" {
+			explicitLimit = true
+		}
+	})
+	if *limit < 1 || *limit > maxWorkers || (explicitLimit && !*groups) {
+		return errors.New("-commit-limit requires -commit-groups and a value from 1 to 8")
 	}
 	if *persist && !*groups {
 		return errors.New("-persist-journal requires -commit-groups")
@@ -83,6 +93,7 @@ func serve(ctx context.Context, args []string) error {
 		}
 	}
 	g.pool.groupWait = *gather
+	g.pool.groupLimit = *limit
 	g.slots.adaptive = *adaptive
 	if err := g.keys.reload(*identity); err != nil {
 		return err

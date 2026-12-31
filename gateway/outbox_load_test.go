@@ -803,6 +803,20 @@ func (d *service) handlerReport(t *testing.T, start time.Time, report map[string
 	report["probe_checks"] = probes
 	report["handler_samples"] = handlers
 	if os.Getenv("LOAD_COMMIT_GROUPS") == "1" {
+		limit := maxWorkers
+		if raw := os.Getenv("LOAD_COMMIT_LIMIT"); raw != "" {
+			var err error
+			limit, err = strconv.Atoi(raw)
+			check(t, err)
+		}
+		for _, sizes := range groups {
+			for n := range sizes {
+				if n > limit {
+					t.Fatal("commit exceeded configured limit")
+				}
+			}
+		}
+		report["commit_limit"] = limit
 		report["created_per_commit"] = groups
 	}
 	report["diagnostics"] = failures

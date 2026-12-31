@@ -91,6 +91,15 @@ func (pool *workerPool) notify() {
 	}
 }
 
+// Limit how many reviews share an uncertain write. The admission queue
+// and the worker protocol keep their existing independent bounds.
+func (pool *workerPool) batchLimit() int {
+	if pool.groupLimit == 0 {
+		return maxWorkers
+	}
+	return pool.groupLimit
+}
+
 // Let callers taking over released slots join the next disk write. A
 // single deadline covers the whole group, even if a queued caller leaves.
 func (pool *workerPool) gather() {
@@ -102,7 +111,7 @@ func (pool *workerPool) gather() {
 	defer timer.Stop()
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
-	for len(pool.waiting) > 0 && len(pool.waiting) < maxWorkers && time.Now().Before(end) {
+	for len(pool.waiting) > 0 && len(pool.waiting) < pool.batchLimit() && time.Now().Before(end) {
 		if commitPrefix(pool.waiting) != len(pool.waiting) {
 			return
 		}
@@ -137,7 +146,7 @@ func (pool *workerPool) drainGroups(w worker) {
 			pool.mu.Unlock()
 			return
 		}
-		n := commitPrefix(pool.waiting)
+		n := min(pool.batchLimit(), commitPrefix(pool.waiting))
 		batch := slices.Clone(pool.waiting[:n])
 		pool.waiting = slices.Delete(pool.waiting, 0, n)
 		pool.mu.Unlock()

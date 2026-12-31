@@ -143,6 +143,9 @@ func (d *service) start(t *testing.T) {
 	if os.Getenv("LOAD_JOURNAL") == "persist" {
 		cmd.Args = append(cmd.Args, "-persist-journal")
 	}
+	if limit := os.Getenv("LOAD_COMMIT_LIMIT"); limit != "" {
+		cmd.Args = append(cmd.Args, "-commit-limit", limit)
+	}
 	if dwell := os.Getenv("LOAD_COMMIT_WAIT"); dwell != "" {
 		cmd.Args = append(cmd.Args, "-commit-wait", dwell)
 	}

@@ -397,3 +397,73 @@ cat >/dev/null
 		t.Fatal("queued request crossed closed gate", r)
 	}
 }
+
+func TestCommitLimitContainsDisconnectedGroup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+
+	helper := filepath.Join(t.TempDir(), "worker")
+	check(t, os.WriteFile(helper, []byte(`#!/bin/sh
+for n in 1 2 3 4 5 6 7 8; do
+    printf '{"sequence":%s,"status":503,"cause":"database_connection"}\n' "$n"
+done
+cat >/dev/null
+`), 0700))
+	for _, limit := range []int{1, 4, maxWorkers} {
+		var gate storageGate
+		lease, ok := gate.enter(ctx, time.Now().Add(time.Second))
+		if !ok {
+			t.Fatal("missing admission")
+		}
+		pool := &workerPool{groupLimit: limit}
+		var items []*delivery
+		for i := range maxWorkers {
+			items = append(items, &delivery{ctx: ctx, permit: lease, pin: "a", id: uuid(i + 1), body: []byte("review"), done: make(chan decision, 1)})
+		}
+		pool.waiting = append(pool.waiting, items...)
+		pool.drainGroups(worker{python: helper, state: filepath.Dir(helper), groups: true})
+		pool.close()
+		for i, r := range items {
+			result := <-r.done
+			if i < limit {
+				if result.Cause != "database_connection" || result.Status != 503 || result.deferred {
+					t.Fatal("lost uncertain write", limit, i, result)
+				}
+			} else if !result.deferred || result.Status != 0 {
+				t.Fatal("sent a second group after disconnect", limit, i, result)
+			}
+		}
+	}
+}
+
+func TestCommitLimitWakesAtCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := workerPool{groupLimit: 2, groupWait: 25 * time.Millisecond, busy: true}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go pool.enqueue(worker{}, &delivery{ctx: ctx})
+		synctest.Wait()
+		start := time.Now()
+		done := make(chan time.Duration, 1)
+		go func() { pool.gather(); done <- time.Since(start) }()
+		synctest.Wait()
+		time.Sleep(time.Millisecond)
+		go pool.enqueue(worker{}, &delivery{ctx: ctx})
+		if elapsed := <-done; elapsed != time.Millisecond {
+			t.Fatal("full group waited", elapsed)
+		}
+		cancel()
+		synctest.Wait()
+	})
+}
+
+func TestCommitLimitRequiresGrouping(t *testing.T) {
+	dir := t.TempDir()
+	check(t, os.Chmod(dir, 0700))
+	for _, args := range [][]string{{"-commit-limit", "4"}, {"-commit-groups", "-commit-limit", "0"}, {"-commit-groups", "-commit-limit", "9"}} {
+		err := serve(t.Context(), append([]string{"-python", "/unused", "-state", dir}, args...))
+		if err == nil || err.Error() != "-commit-limit requires -commit-groups and a value from 1 to 8" {
+			t.Fatal(args, err)
+		}
+	}
+}
