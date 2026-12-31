@@ -133,6 +133,10 @@ def lookup(db, token, digest):
     stored = db.execute(
         "SELECT digest,receipt FROM deliveries WHERE token=?", (token,)
     ).fetchone()
+    return _match(stored, digest)
+
+
+def _match(stored, digest):
     if not stored:
         return None
     if not hmac.compare_digest(stored[0], digest):
@@ -326,7 +330,17 @@ def _probe(root, rows, session):
     with transaction(root, write=False, session=session) as db:
         for key in {row.key for row in rows}:
             verify_store(db, key)
-        matches = [lookup(db, row.token, row.digest) for row in rows]
+        if isinstance(db, Session) and len(rows) > 1:
+            # Only the read snapshot can share results. A write can change
+            # what the next occurrence of the same token should return.
+            stored = db.execute(
+                "SELECT token,digest,receipt FROM deliveries WHERE token=ANY(?::text[])",
+                (list(dict.fromkeys(row.token for row in rows)),),
+            ).fetchall()
+            by_token = {token: (digest, receipt) for token, digest, receipt in stored}
+            matches = [_match(by_token.get(row.token), row.digest) for row in rows]
+        else:
+            matches = [lookup(db, row.token, row.digest) for row in rows]
         ordered = None in matches and isinstance(db, Session) and db.order_writes()
     return matches, ordered
 

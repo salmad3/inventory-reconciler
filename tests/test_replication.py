@@ -1303,6 +1303,46 @@ class Streaming(TestCase):
                 self.assertEqual(writes, 2)
                 self.assertEqual(lab.compare(), 2)
 
+    def test_group_looks_up_duplicate_tokens_once_but_rechecks_each_write(self):
+        with temporary_cluster() as lab:
+            root, body, reg, _, cfg = self.reviewer(lab)
+            existing = receive(root, PIN, MESSAGE, body)
+            changed = json.dumps(review(state="void")[0]).encode()
+            new = ident(901)
+            provision(root / "registers" / PARTNER / (new + ".json"), reg)
+            source = bytearray([6])
+            for message, data in (
+                (new, body),
+                (MESSAGE, changed),
+                (new, changed),
+                (MESSAGE, body),
+                (new, body),
+                (MESSAGE, body),
+            ):
+                frame = f"{PIN} {message}\n".encode() + data
+                source += len(frame).to_bytes(4, "big") + frame
+            with closing(Session(cfg)) as worker:
+                out = io.BytesIO()
+                with patch.object(worker, "execute", wraps=worker.execute) as queries:
+                    self.assertEqual(
+                        stream_reviews(
+                            root, io.BytesIO(source), out, session=worker, grouped=True
+                        ),
+                        0,
+                    )
+                rows = [json.loads(line) for line in out.getvalue().splitlines()]
+                self.assertEqual(
+                    [r["status"] for r in rows], [201, 409, 409, 200, 200, 200]
+                )
+                self.assertEqual(rows[0]["receipt"], rows[4]["receipt"])
+                for i in (3, 5):
+                    self.assertEqual(rows[i]["receipt"], existing["receipt"])
+                self.assertEqual(lab.compare(), 2)
+                sql = [call.args[0] for call in queries.call_args_list]
+                # One snapshot for all six, then one fresh lookup for each
+                # candidate, in the order the group arrived.
+                self.assertEqual(sum("FROM deliveries" in q for q in sql), 4)
+
     def test_group_retries_and_verifies_every_replica_receipt(self):
         with temporary_cluster() as lab:
             root, body, reg, _, cfg = self.reviewer(lab)
