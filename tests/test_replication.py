@@ -173,6 +173,26 @@ class ReceiptChecks(TestCase):
 
 
 class StorageSamples(TestCase):
+    def test_wal_counters_follow_the_current_writer(self):
+        sample = WaitSampler(None)
+        for name in ("wal_records", "full_page_images", "wal_buffers_full"):
+            self.assertIn(name, sample.counters)
+        for version in (160000, 170000, 180000):
+            sql = sample.io_sql(version)
+            self.assertIn("wal_records, wal_fpi, wal_buffers_full", sql)
+
+    def test_lab_wal_compression_is_explicit(self):
+        with TemporaryDirectory() as parent:
+            for name in ("off", "pglz"):
+                with patch.dict(os.environ, LAB_WAL_COMPRESSION=name):
+                    self.assertEqual(Lab(Path(parent)).wal_compression, name)
+            for name in ("", "on", "pglz\nfsync=off"):
+                with (
+                    patch.dict(os.environ, LAB_WAL_COMPRESSION=name),
+                    self.assertRaisesRegex(ValueError, "LAB_WAL_COMPRESSION"),
+                ):
+                    Lab(Path(parent))
+
     def test_reread_inconsistent_positions_once(self):
         sample = WaitSampler(None)
         counts = (3,) * len(sample.counters)

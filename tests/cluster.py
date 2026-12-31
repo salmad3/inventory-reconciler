@@ -89,7 +89,8 @@ class WaitSampler:
                      FROM pg_stat_io WHERE object='wal') io
             """
         return f"""
-        SELECT {wal}, wal_bytes::bigint, {checkpoints}, buffers_clean,
+        SELECT {wal}, wal_bytes::bigint, wal_records, wal_fpi, wal_buffers_full,
+               {checkpoints}, buffers_clean,
                clients.n_writes, clients.n_syncs,
                (SELECT count(*) FROM pg_stat_activity
                      WHERE backend_type='autovacuum worker'),
@@ -110,6 +111,9 @@ class WaitSampler:
         "write_us",
         "sync_us",
         "bytes",
+        "wal_records",
+        "full_page_images",
+        "wal_buffers_full",
         "checkpoints",
         "checkpoint_buffers",
         "clean_buffers",
@@ -249,6 +253,9 @@ class Lab:
         if buffers not in ("32", "128"):
             raise ValueError("LAB_BUFFER_MB must be 32 or 128")
         self.buffer_mb = int(buffers)
+        self.wal_compression = os.environ.get("LAB_WAL_COMPRESSION", "off")
+        if self.wal_compression not in ("off", "pglz"):
+            raise ValueError("LAB_WAL_COMPRESSION must be off or pglz")
         self.wal_sync = os.environ.get("LAB_WAL_SYNC", "")
         if self.wal_sync not in ("", "fsync_writethrough"):
             raise ValueError("LAB_WAL_SYNC must be fsync_writethrough or unset")
@@ -685,6 +692,7 @@ ssl_ca_file = '{directory}/ca.pem'
 ssl_cert_file = '{directory}/cert.pem'
 ssl_key_file = '{directory}/key.pem'
 wal_level = replica
+wal_compression = '{self.wal_compression}'
 hot_standby = on
 wal_keep_size = '128MB'
 shared_buffers = '{self.buffer_mb}MB'
@@ -803,6 +811,8 @@ log_parameter_max_length_on_error = 0
                 (self.buffer_mb * 1024 * 1024,),
             ):
                 raise RuntimeError("unexpected lab storage settings")
+            if self.sql(node, "SHOW wal_compression") != self.wal_compression:
+                raise RuntimeError("unexpected WAL compression")
             actual = self.sql(node, "SHOW wal_sync_method")
             if not actual or (self.wal_sync and self.wal_sync != actual):
                 raise RuntimeError("unexpected WAL sync method")
@@ -1220,6 +1230,7 @@ def main():
                 response["storage"] = lab.monitor.storage
                 response["buffer_mb"] = lab.buffer_mb
                 response["wal_sync_method"] = lab.wal_sync
+                response["wal_compression"] = lab.wal_compression
                 response["primary_setup_ms"] = lab.primary_ms
                 response["link_timeouts"] = lab.checks["link_timeouts"]
             if lab.fenced is not None:

@@ -292,6 +292,7 @@ type failoverLab struct {
 	blockedStarts   int
 	partitionChecks map[string]int
 	walSync         string
+	walCompression  string
 	separateWAL     bool
 	bufferMB        int
 	primarySetupMS  int
@@ -349,6 +350,7 @@ func (l *failoverLab) change(t *testing.T, command string) (json.RawMessage, int
 		LinkTimeouts    int            `json:"link_timeouts"`
 		BufferMB        int            `json:"buffer_mb"`
 		WALSync         string         `json:"wal_sync_method"`
+		WALCompression  string         `json:"wal_compression"`
 		SeparateWAL     bool           `json:"separate_wal"`
 	}
 	check(t, l.output.Decode(&message))
@@ -356,6 +358,7 @@ func (l *failoverLab) change(t *testing.T, command string) (json.RawMessage, int
 	l.partitionChecks = message.PartitionChecks
 	l.bufferMB = message.BufferMB
 	l.walSync = message.WALSync
+	l.walCompression = message.WALCompression
 	l.separateWAL = message.SeparateWAL
 	l.primarySetupMS = message.PrimarySetupMS
 	l.linkTimeouts = message.LinkTimeouts
@@ -386,6 +389,14 @@ func (l *failoverLab) checkReplica(t *testing.T, count int, report map[string]an
 		report["storage_5s"] = l.storage
 		report["buffer_mb"] = l.bufferMB
 		report["wal_sync_method"] = l.walSync
+		mode := os.Getenv("LAB_WAL_COMPRESSION")
+		if mode == "" {
+			mode = "off"
+		}
+		if l.walCompression != mode {
+			t.Fatal("WAL compression disagrees with configuration")
+		}
+		report["wal_compression"] = l.walCompression
 		if l.primarySetupMS <= 0 || l.primarySetupMS > 35000 || l.linkTimeouts < 0 {
 			t.Fatal("invalid primary setup measurements")
 		}
