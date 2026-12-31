@@ -75,3 +75,28 @@ func TestBacklogFloorRespectsPercentileRank(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckpointFlowSeparatesDriverWaitFromCreditAndObservation(t *testing.T) {
+	// The first sender waits directly for credit. The next line is late
+	// before the driver even asks for credit. Another sender overtakes both.
+	sec := time.Second
+	clocks := []deliveryClock{
+		{offer: sourceOffer{credit: 5 * sec, start: 5 * sec}, reply: 7 * sec},
+		{offer: sourceOffer{behind: 5 * sec, start: 5 * sec}, reply: 7 * sec},
+		{offer: sourceOffer{}, reply: sec},
+	}
+	windows := checkpointFlow(1, clocks, []time.Duration{11 * sec, 10 * sec, 2 * sec})
+	want := []sourceWindow{
+		{Due: 3, Offered: 1, Replies: 1, Confirmed: 1, Unreached: 1, Waiting: 1, OldestMS: 5000},
+		{Offered: 2, Replies: 2, AwaitingCheckpoint: 2},
+		{Confirmed: 2},
+	}
+	if len(windows) != len(want) {
+		t.Fatal(windows)
+	}
+	for i, w := range windows {
+		if w != want[i] {
+			t.Fatalf("interval %d got %+v want %+v", i, w, want[i])
+		}
+	}
+}

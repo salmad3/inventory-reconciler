@@ -709,6 +709,12 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 		result["lines_advanced_by_sender"] = folded
 		result["checkpoint_poll_writes"] = saves
 		result["slowest_confirmations"] = checkpointTail(complete, clocks)
+		result["source_5s"] = checkpointFlow(p.rate, clocks, complete)
+		if dwell := os.Getenv("LOAD_COMMIT_WAIT"); dwell != "" {
+			v, err := time.ParseDuration(dwell)
+			check(t, err)
+			result["receiver_wait_us"] = v.Microseconds()
+		}
 		result["attempts"] = phases["post"].(map[string]any)["outcomes"]
 		result["sender_timings"] = phases
 		d.handlerReport(t, start, result)

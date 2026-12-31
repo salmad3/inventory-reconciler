@@ -529,3 +529,65 @@ func TestAttemptsAfterUnavailable(t *testing.T) {
 		t.Fatal("changed attempt totals")
 	}
 }
+
+// Five-second counts use each line's original due time, including after
+// restart. The gauges partition all due but unconfirmed lines at the end
+// of the interval. The driver can be late before it asks for any credit.
+type sourceWindow struct {
+	Due                int   `json:"due"`
+	Offered            int   `json:"offered"`
+	Replies            int   `json:"replies"`
+	Confirmed          int   `json:"confirmed"`
+	Unreached          int   `json:"unreached"`
+	Waiting            int   `json:"waiting_for_credit"`
+	Reading            int   `json:"reading"`
+	AwaitingReply      int   `json:"awaiting_reply"`
+	AwaitingCheckpoint int   `json:"awaiting_checkpoint"`
+	OldestMS           int64 `json:"oldest_source_ms"`
+}
+
+func checkpointFlow(rate int, clocks []deliveryClock, complete []time.Duration) []sourceWindow {
+	const width = 5 * time.Second
+	due := func(i int) time.Duration { return time.Duration(i) * time.Second / time.Duration(rate) }
+	var windows []sourceWindow
+	var reachedAt, grantedAt []int
+	for i, c := range clocks {
+		at := due(i)
+		end := at + complete[i]
+		for len(windows) <= int(end/width) {
+			windows = append(windows, sourceWindow{})
+			reachedAt = append(reachedAt, 0)
+			grantedAt = append(grantedAt, 0)
+		}
+		windows[at/width].Due++
+		reachedAt[(at+c.offer.behind)/width]++
+		grantedAt[(at+c.offer.behind+c.offer.credit)/width]++
+		windows[(at+c.offer.start)/width].Offered++
+		// The wall clock join allows one microsecond of rounding.
+		windows[min(at+c.reply, end)/width].Replies++
+		windows[end/width].Confirmed++
+	}
+	var arrived, reached, granted, offered, replied, confirmed, oldest int
+	for i := range windows {
+		w := &windows[i]
+		arrived += w.Due
+		reached += reachedAt[i]
+		granted += grantedAt[i]
+		offered += w.Offered
+		replied += w.Replies
+		confirmed += w.Confirmed
+		w.Unreached = arrived - reached
+		w.Waiting = reached - granted
+		w.Reading = granted - offered
+		w.AwaitingReply = offered - replied
+		w.AwaitingCheckpoint = replied - confirmed
+		end := time.Duration(i+1) * width
+		for oldest < arrived && due(oldest)+clocks[oldest].offer.start < end {
+			oldest++
+		}
+		if oldest < arrived {
+			w.OldestMS = (end - due(oldest)).Milliseconds()
+		}
+	}
+	return windows
+}
