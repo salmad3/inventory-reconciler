@@ -73,6 +73,7 @@ func checkpointProfile(name string) bool {
 // Each source is an independent, retained NDJSON file. The producer never
 // sees a row before its scheduled arrival, even when it restarts at byte zero.
 type checkpointTrace struct {
+	events                      chan checkpointPageResult
 	source, queue, path, binary string
 	peer, rate, rows            int
 	window                      int
@@ -128,6 +129,10 @@ func (p *checkpointTrace) observePage(page checkpointPageResult, now time.Time) 
 	if err := p.observe(page.sourceStatus, now); err != nil {
 		return err
 	}
+	if p.events != nil {
+		p.folded += page.Confirmed - previous
+		return nil
+	}
 	p.folded += page.After - previous
 	if page.Confirmed > page.After {
 		p.saves++
@@ -138,15 +143,13 @@ func (p *checkpointTrace) observePage(page checkpointPageResult, now time.Time) 
 func (p *checkpointTrace) poll(ctx context.Context) error {
 	next := p.started.Add(time.Second + time.Duration(p.peer)*time.Second/participants)
 	for {
-		if err := waitUntil(ctx, next); err != nil {
-			return err
+		if p.events == nil {
+			if err := waitUntil(ctx, next); err != nil {
+				return err
+			}
 		}
-		raw, err := p.command(ctx, "checkpoint", "-advance").Output()
+		page, err := p.nextPage(ctx)
 		if err != nil {
-			return fmt.Errorf("advance checkpoint: %w", err)
-		}
-		var page checkpointPageResult
-		if err := json.Unmarshal(raw, &page); err != nil {
 			return err
 		}
 		if err := p.observePage(page, time.Now()); err != nil {
@@ -168,7 +171,7 @@ func (p *checkpointTrace) poll(ctx context.Context) error {
 			}
 			return nil
 		}
-		if page.More {
+		if p.events != nil || page.More {
 			continue
 		}
 		next = maxTime(next.Add(time.Second), time.Now())
@@ -403,6 +406,10 @@ func (d *service) measureCheckpoints(t *testing.T, p stage, ids []string, messag
 	if modeFlag != "" && modeFlag != "1" && modeFlag != "0" {
 		t.Fatal("expected LOAD_RECEIPT_CHECKPOINT=0 or 1")
 	}
+	stream := os.Getenv("LOAD_CHECKPOINT_STREAM")
+	if stream != "" && stream != "0" && (stream != "1" || modeFlag != "1") {
+		t.Fatal("LOAD_CHECKPOINT_STREAM=1 requires LOAD_RECEIPT_CHECKPOINT=1")
+	}
 	flushAfter := defaultFlushAfter
 	if raw := os.Getenv("LOAD_FLUSH_AFTER"); raw != "" {
 		var err error
@@ -416,6 +423,9 @@ func (d *service) measureCheckpoints(t *testing.T, p stage, ids []string, messag
 	for i, dir := range ids {
 		src := sources[i]
 		src.fold = modeFlag == "1"
+		if stream == "1" {
+			src.events = make(chan checkpointPageResult, checkpointPage)
+		}
 		window, err := newFeedWindow(os.Getenv("LOAD_MAX_AHEAD"))
 		check(t, err)
 		src.feed = window
@@ -436,7 +446,7 @@ func (d *service) measureCheckpoints(t *testing.T, p stage, ids []string, messag
 		if d.storage.volume == "isolated" && (box.volumes == nil || !box.storageCurrent()) {
 			t.Fatal("missing queue placement guard")
 		}
-		s := &loadSender{dir: dir, box: box, fold: src.fold, flushAfter: flushAfter, slow: true, plan: sourcePlan{Ceiling: hz}}
+		s := &loadSender{events: src.events, dir: dir, box: box, fold: src.fold, flushAfter: flushAfter, slow: true, plan: sourcePlan{Ceiling: hz}}
 		if d.lab != nil {
 			s.addresses = d.addr + "," + d.lab.other.addr
 			if i%2 == 1 {
@@ -662,6 +672,7 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 	if os.Getenv("LOAD_TIMINGS") == "1" {
 		phases := phaseSummary(t, senders, start, p.seconds)
 		result["receipt_checkpoint"] = sources[0].fold
+		result["checkpoint_stream"] = sources[0].events != nil
 		result["lines_advanced_by_sender"] = folded
 		result["checkpoint_poll_writes"] = saves
 		result["slowest_confirmations"] = checkpointTail(complete, clocks)

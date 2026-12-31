@@ -63,6 +63,7 @@ func loadCapacity(t *testing.T) int {
 }
 
 type loadSender struct {
+	events         chan<- checkpointPageResult
 	flushAfter     time.Duration
 	fold           bool
 	slow           bool
@@ -88,6 +89,10 @@ func (s *loadSender) start(t *testing.T, d *service) {
 		"-to", "https://"+d.addr, "-identity", s.dir)
 	if s.flushAfter != 0 {
 		cmd.Args = append(cmd.Args, "-flush-after", s.flushAfter.String())
+	}
+	if s.events != nil {
+		cmd.Args = append(cmd.Args, "-emit-checkpoints")
+		cmd.Stdout = &checkpointPipe{events: s.events}
 	}
 	if s.fold {
 		cmd.Args = append(cmd.Args, "-advance")
@@ -133,6 +138,9 @@ func (s *loadSender) waitStopped(t *testing.T, kill bool) {
 	cmd := s.cmd
 	s.cmd = nil
 	err := cmd.Wait()
+	if pipe, ok := cmd.Stdout.(*checkpointPipe); ok && !kill && len(pipe.pending) > 0 {
+		t.Fatal("incomplete checkpoint on clean shutdown")
+	}
 	// A killed process may have been writing a sample. Keep only complete
 	// records so a restarted sender cannot join two unrelated lines.
 	if b := s.timings.Bytes(); len(b) > 0 && b[len(b)-1] != '\n' {
