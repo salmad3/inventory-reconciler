@@ -20,6 +20,13 @@ class DeliveryLock(Enum):
     FINAL = "LOCK TABLE inventory.deliveries IN SHARE ROW EXCLUSIVE MODE"
 
 
+class PairConnectTimeout(StoreFault):
+    """A paired connection timed out before any transaction could start."""
+
+    def __init__(self):
+        super().__init__("database_connection")
+
+
 class DeliveryLockTimeout(StoreFault):
     """The delivery lock timed out before any read or write. Rollback succeeded."""
 
@@ -100,7 +107,10 @@ class Session:
     def connect(self):
         if self.conn is None or self.conn.closed:
             if self.pair:
-                self.conn = self.pair.open()
+                try:
+                    self.conn = self.pair.open()
+                except self.driver.errors.ConnectionTimeout:
+                    raise PairConnectTimeout() from None
                 return self.conn
             self.conn = self.driver.connect(
                 host=self.config["socket"],

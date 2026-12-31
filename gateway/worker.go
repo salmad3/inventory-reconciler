@@ -40,7 +40,11 @@ func (w worker) ready(ctx context.Context) bool {
 }
 
 func preflightCause(raw []byte) string {
-	return knownCause(strings.TrimSuffix(string(raw), "\n"))
+	cause := strings.TrimSuffix(string(raw), "\n")
+	if cause == "database_connect_timeout" {
+		return cause
+	}
+	return knownCause(cause)
 }
 
 func (w worker) readiness(ctx context.Context) string {

@@ -13,7 +13,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from inventory_core.claims import _stage, conflicts
-from inventory_core.postgres import classify
+from inventory_core.postgres import PairConnectTimeout, classify
 from inventory_core.receiver import (
     Denied,
     Unavailable,
@@ -57,6 +57,43 @@ class StartupChecks(TestCase):
             ):
                 self.assertEqual(main(), 1)
                 self.assertEqual(err.getvalue(), expected)
+
+    def test_only_consecutive_handshake_timeouts_get_one_last_attempt(self):
+        cfg = {"primary": "first"}
+        slow = PairConnectTimeout()
+        connection = StoreFault("database_connection")
+        for causes, after, expected in (
+            ([slow, slow, slow], cfg, 3),
+            ([connection, slow], cfg, 2),
+            ([slow, connection], cfg, 2),
+            ([slow, slow], {"primary": "different"}, 2),
+            ([slow, StoreFault("standby_guard")], cfg, 2),
+        ):
+            probe = Mock(side_effect=causes)
+            with (
+                patch(
+                    "inventory_core.receiver.database_config",
+                    side_effect=[cfg, cfg, after],
+                ),
+                patch("inventory_core.receiver.time.sleep"),
+                self.assertRaises(StoreFault),
+            ):
+                _startup_check(None, probe)
+            self.assertEqual(probe.call_count, expected)
+
+    def test_late_preflight_cannot_start_another_handshake(self):
+        probe = Mock(side_effect=PairConnectTimeout())
+        with (
+            patch(
+                "inventory_core.receiver.database_config",
+                return_value={"primary": "first"},
+            ),
+            patch("inventory_core.receiver.time") as clock,
+            self.assertRaises(PairConnectTimeout),
+        ):
+            clock.monotonic.side_effect = [0, 2, 2.15, 5, 8]
+            _startup_check(None, probe)
+        self.assertEqual(probe.call_count, 2)
 
     def test_transient_probe_retries_once_on_the_same_pair(self):
         cfg = {"primary": "first"}

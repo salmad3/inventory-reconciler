@@ -29,6 +29,7 @@ from .claims import (
 from .postgres import (
     DeliveryLock,
     DeliveryLockTimeout,
+    PairConnectTimeout,
     RetryTransaction,
     Session,
     StandbyNotReady,
@@ -660,23 +661,29 @@ def stream_reviews(
 def _startup_check(root, check):
     """Retry only a read-only readiness check on an unchanged pair."""
     cfg = database_config(root)
-    try:
-        return check()
-    except StoreFault as error:
-        if (
-            not cfg
-            or "primary" not in cfg
-            or error.cause
-            not in (
-                "database_connection",
-                "database_starting",
-            )
-        ):
-            raise
-        time.sleep(0.15)
-        if database_config(root) != cfg:
-            raise
-        return check()
+    deadline = time.monotonic() + RETRY_BUDGET
+    attempts = timeouts = 0
+    while True:
+        try:
+            return check()
+        except StoreFault as error:
+            # The first retry covers transient connections. Allow one
+            # more only if neither handshake established the pair.
+            attempts += 1
+            if isinstance(error, PairConnectTimeout):
+                timeouts += 1
+            retry = attempts == 1 or attempts == timeouts == 2
+            if (
+                not cfg
+                or "primary" not in cfg
+                or error.cause not in ("database_connection", "database_starting")
+                or not retry
+                or time.monotonic() + 0.15 >= deadline
+            ):
+                raise
+            time.sleep(0.15)
+            if database_config(root) != cfg or time.monotonic() >= deadline:
+                raise
 
 
 def main():
@@ -771,7 +778,9 @@ def main():
             else:
                 result = run_admin()
         except StoreFault as error:
-            if args.action == "check" and error.cause in (
+            if args.action == "check" and isinstance(error, PairConnectTimeout):
+                print("database_connect_timeout", file=sys.stderr)
+            elif args.action == "check" and error.cause in (
                 "database_connection",
                 "database_starting",
                 "database_shutdown",

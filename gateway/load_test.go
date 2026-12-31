@@ -123,7 +123,8 @@ func (d *service) start(t *testing.T) {
 
 func retryStart(stage string) bool {
 	switch stage {
-	case "preflight database_connection", "preflight database_starting", "preflight statement_cancelled", "preflight lock_timeout":
+	case "preflight database_connection", "preflight database_connect_timeout", "preflight database_starting",
+		"preflight statement_cancelled", "preflight lock_timeout":
 		return true
 	}
 	return false

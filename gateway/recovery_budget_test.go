@@ -105,12 +105,13 @@ func TestStartupFailureAllowsOnlyKnownStages(t *testing.T) {
 
 func TestPreflightReportsOnlyKnownCauses(t *testing.T) {
 	for raw, want := range map[string]string{
-		"database_connection\n":    "database_connection",
-		"statement_cancelled\n":    "statement_cancelled",
-		"primary_guard\n":          "primary_guard",
-		"private\nprimary_guard\n": "unclassified",
-		"untrusted\n":              "unclassified",
-		"":                         "unclassified",
+		"database_connect_timeout\n": "database_connect_timeout",
+		"database_connection\n":      "database_connection",
+		"statement_cancelled\n":      "statement_cancelled",
+		"primary_guard\n":            "primary_guard",
+		"private\nprimary_guard\n":   "unclassified",
+		"untrusted\n":                "unclassified",
+		"":                           "unclassified",
 	} {
 		if got := preflightCause([]byte(raw)); got != want {
 			t.Fatal("incorrect preflight cause", got)
@@ -123,7 +124,8 @@ func TestPreflightReportsOnlyKnownCauses(t *testing.T) {
 
 func TestRecoveryAuditRetriesOnlyTransientPreflightFailures(t *testing.T) {
 	for stage, want := range map[string]bool{
-		"preflight database_connection": true, "preflight database_starting": true,
+		"preflight database_connect_timeout": true,
+		"preflight database_connection":      true, "preflight database_starting": true,
 		"preflight statement_cancelled": true, "preflight lock_timeout": true,
 		"preflight primary_guard": false, "preflight standby_guard": false,
 		"preflight unclassified": false, "listen": false, "warmup": false, "unknown": false,

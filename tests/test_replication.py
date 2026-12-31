@@ -4,6 +4,7 @@ import io
 import json
 import os
 import signal
+import socket
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +20,7 @@ from inventory_core.receiver import (
     Prepared,
     Unavailable,
     _commit,
+    _startup_check,
     admin,
     handle,
     receive,
@@ -1051,6 +1053,30 @@ class Streaming(TestCase):
         admin(root, "init")
 
         return root, body, reg, path, cfg
+
+    def test_preflight_recovers_after_two_stalled_primary_handshakes(self):
+        import psycopg
+
+        with temporary_cluster() as lab, socket.socket() as stalled:
+            root, _, _, _, cfg = self.reviewer(lab)
+            # A loopback listener that never reads the TLS negotiation.
+            stalled.bind(("127.0.0.1", 0))
+            stalled.listen(2)
+            original = psycopg.connect
+            attempts = []
+
+            def connect(**kwargs):
+                if kwargs["host"] == cfg["primary"]["name"]:
+                    attempts.append(kwargs["port"])
+                    if len(attempts) <= 2:
+                        kwargs["port"] = stalled.getsockname()[1]
+                return original(**kwargs)
+
+            with patch.object(psycopg, "connect", side_effect=connect):
+                result = _startup_check(root, lambda: admin(root, "check"))
+            self.assertEqual(attempts, [cfg["primary"]["port"]] * 3)
+            self.assertEqual(result["status"], 200)
+            self.assertEqual(lab.compare(), 0)
 
     def test_prewrite_guard_cannot_outlive_the_group_deadline(self):
         with temporary_cluster() as lab:
