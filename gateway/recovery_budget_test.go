@@ -53,3 +53,37 @@ func TestRecoveryBudgetLeavesTimeForReply(t *testing.T) {
 		}
 	})
 }
+
+func TestGatewayStartupPreservesTheReadinessTarget(t *testing.T) {
+	for _, delay := range []time.Duration{time.Second, 6 * time.Second, 2 * workerBudget} {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			elapsed, err := awaitGateway(t.Context(), nil, func(context.Context) bool { return time.Since(start) >= delay })
+			if elapsed != delay || (err != nil) != (delay == 2*workerBudget) || (elapsed > gatewayStartTarget) != (delay > 5*time.Second) {
+				t.Fatal(delay, elapsed, err)
+			}
+		})
+	}
+}
+
+func TestGatewayStartupStopsOnExitAndCancellation(t *testing.T) {
+	for _, exit := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			done := make(chan struct{})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			go func() {
+				time.Sleep(101 * time.Millisecond)
+				if exit {
+					close(done)
+				} else {
+					cancel()
+				}
+			}()
+			elapsed, err := awaitGateway(ctx, done, func(context.Context) bool { return false })
+			if elapsed != 101*time.Millisecond || err == nil {
+				t.Fatal(elapsed, err)
+			}
+		})
+	}
+}

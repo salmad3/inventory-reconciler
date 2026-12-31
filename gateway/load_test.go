@@ -95,6 +95,8 @@ type service struct {
 	binary, addr string
 	site         *site
 	cmd          *exec.Cmd
+	exited       chan struct{}
+	exitErr      error
 	lock         *exec.Cmd
 	lockOutput   bytes.Buffer
 	lockFailed   bool
@@ -166,15 +168,68 @@ func (d *service) start(t *testing.T) {
 	}
 	check(t, cmd.Start())
 	d.cmd = cmd
-	for range 250 {
-		c, err := net.DialTimeout("tcp4", d.addr, 100*time.Millisecond)
-		if err == nil {
-			c.Close()
-			return
+	done := make(chan struct{})
+	d.exited = done
+	go func() {
+		d.exitErr = cmd.Wait()
+		close(done)
+	}()
+	dialer := net.Dialer{Timeout: 100 * time.Millisecond}
+	elapsed, err := awaitGateway(t.Context(), done, func(ctx context.Context) bool {
+		c, err := dialer.DialContext(ctx, "tcp4", d.addr)
+		if err != nil {
+			return false
 		}
-		time.Sleep(20 * time.Millisecond)
+		c.Close()
+		return true
+	})
+	if err != nil {
+		select {
+		case <-done:
+			d.cmd = nil
+			t.Fatalf("gateway exited before readiness after %v: %v", elapsed, d.exitErr)
+		default:
+			t.Fatalf("gateway not ready after %v: %v", elapsed, err)
+		}
 	}
-	t.Fatal("private daemon failed to start")
+	t.Logf("gateway ready after %v", elapsed)
+	if elapsed > gatewayStartTarget {
+		// Keep the original miss red, but let the receipt audit finish first.
+		t.Cleanup(func() { t.Errorf("gateway startup exceeded %v: %v", gatewayStartTarget, elapsed) })
+	}
+}
+
+const gatewayStartTarget = 5 * time.Second
+
+// The preflight and worker warmup each have a nine-second budget.
+// A slow restart still counts against every scheduled arrival.
+func awaitGateway(parent context.Context, exited <-chan struct{}, probe func(context.Context) bool) (time.Duration, error) {
+	start := time.Now()
+	ctx, cancel := context.WithDeadline(parent, start.Add(2*workerBudget))
+	defer cancel()
+	for {
+		select {
+		case <-exited:
+			return time.Since(start), fmt.Errorf("gateway exited")
+		default:
+		}
+		if err := ctx.Err(); err != nil {
+			return time.Since(start), err
+		}
+		if time.Since(start) >= 2*workerBudget {
+			return time.Since(start), context.DeadlineExceeded
+		}
+		if probe(ctx) && ctx.Err() == nil && time.Since(start) < 2*workerBudget {
+			return time.Since(start), nil
+		}
+		select {
+		case <-exited:
+			return time.Since(start), fmt.Errorf("gateway exited")
+		case <-ctx.Done():
+			return time.Since(start), ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
 
 func (d *service) stop(t *testing.T, kill bool) {
@@ -185,12 +240,13 @@ func (d *service) stop(t *testing.T, kill bool) {
 	d.cmd = nil
 	if kill {
 		check(t, cmd.Process.Kill())
-		_ = cmd.Wait()
+		<-d.exited
 		d.responses.discardPartial()
 		return
 	}
 	check(t, cmd.Process.Signal(syscall.SIGTERM))
-	check(t, cmd.Wait())
+	<-d.exited
+	check(t, d.exitErr)
 }
 
 func writerTiming(raw string, exit error) (int64, int64, error) {
