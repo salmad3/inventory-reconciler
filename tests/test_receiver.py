@@ -485,7 +485,7 @@ os._exit(10)
             if first is not None:
                 self.assertEqual(info.st_ino, first)
             first = info.st_ino
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("delete",))
         self.assertEqual(self.count()[1], 3)
 
@@ -550,7 +550,7 @@ stream_reviews(Path(sys.argv[2]), sys.stdin.buffer, sys.stdout.buffer,
         (result,) = self.persistent_group((PIN, MESSAGE, self.data))
         self.assertEqual(result["status"], 503)
         self.assertNotIn("receipt", result)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
         self.assertEqual(self.count(), (0, 0))
         self.assertEqual(self.send(self.data)["status"], 201)
@@ -715,7 +715,7 @@ stream_reviews(Path(sys.argv[2]), sys.stdin.buffer, sys.stdout.buffer,
         provision(
             self.reg.with_name(second + ".json"), json.loads(self.reg.read_text())
         )
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             c.execute("""CREATE TRIGGER fail_second BEFORE INSERT ON deliveries
                          WHEN (SELECT COUNT(*) FROM deliveries)=1
                          BEGIN SELECT RAISE(ABORT, 'test rollback'); END""")
