@@ -26,7 +26,13 @@ from .claims import (
     _tag,
     _verify_key,
 )
-from .postgres import DeliveryLock, DeliveryLockTimeout, RetryTransaction, Session
+from .postgres import (
+    DeliveryLock,
+    DeliveryLockTimeout,
+    RetryTransaction,
+    Session,
+    StandbyNotReady,
+)
 from .reconcile import (
     DIMENSIONS,
     MAX_ROWS,
@@ -35,6 +41,7 @@ from .reconcile import (
     read_register,
     scope_of,
 )
+from .replication import wait_for_standby
 from .storage import InvalidStore, StoreFault, private_connection, private_db
 from .values import MAX_BYTES, Invalid, canonical, decode, obj, require, uid
 
@@ -335,6 +342,7 @@ def _commit(root, reviews, session, began, *, grouped=False, persist_journal=Fal
     attempt = 0
     paired = session is not None and session.pair is not None
     lock_retries, interval = (7, 0.9) if paired else (1, 3.0)
+    standby_delay = 0.05
     while True:
         lock = DeliveryLock.CONCURRENT
         if serializations == 4:
@@ -379,6 +387,16 @@ def _commit(root, reviews, session, began, *, grouped=False, persist_journal=Fal
                             raise
                         results.append({"status": 403})
             return results
+        except StandbyNotReady:
+            # No lock survives the wait. Recheck configuration, roles, grant
+            # and delivery ID in the next transaction, at the same lock level.
+            if (
+                not grouped
+                or not paired
+                or not wait_for_standby(standby_delay, began + RETRY_BUDGET)
+            ):
+                raise
+            standby_delay = min(standby_delay * 2, 0.5)
         except DeliveryLockTimeout:
             # Only a rolled-back LOCK before the snapshot qualifies. Keep
             # the same lock strength, even on the last serializable attempt.

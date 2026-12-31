@@ -24,6 +24,10 @@ class DeliveryLockTimeout(StoreFault):
     """The delivery lock timed out before any read or write. Rollback succeeded."""
 
 
+class StandbyNotReady(StoreFault):
+    """The standby guard failed before the first write and rollback completed."""
+
+
 class RetryTransaction(StoreFault):
     """The current serializable transaction must be retried from scratch."""
 
@@ -117,7 +121,7 @@ class Session:
 
     @contextmanager
     def transaction(self, write, *, delivery=False, lock=DeliveryLock.CONCURRENT):
-        waiting = False
+        waiting = checking = False
         try:
             conn = self.connect()
             with conn.transaction():
@@ -134,7 +138,9 @@ class Session:
                     conn.execute(lock.value)
                     waiting = False
                 if self.pair:
+                    checking = delivery and write
                     self.pair.guard(conn)
+                    checking = False
                 yield self
         except (
             self.driver.errors.SerializationFailure,
@@ -153,7 +159,19 @@ class Session:
                     raise DeliveryLockTimeout("delivery_lock_timeout") from None
             self.close()
             raise StoreFault(classify(error)) from None
-        except InvalidStore:
+        except InvalidStore as error:
+            # Only a rollback from the guard before yield can safely wait.
+            # Keep the original connections. Never reconnect to finish a write.
+            if (
+                checking
+                and isinstance(error, StoreFault)
+                and error.cause == "standby_guard"
+                and not conn.closed
+                and not self.pair.replica.closed
+                and conn.info.transaction_status
+                == self.driver.pq.TransactionStatus.IDLE
+            ):
+                raise StandbyNotReady(error.cause) from None
             self.close()
             raise
 

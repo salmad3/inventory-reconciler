@@ -18,6 +18,7 @@ from inventory_core.postgres import DeliveryLock, Session
 from inventory_core.receiver import (
     Prepared,
     Unavailable,
+    _commit,
     admin,
     handle,
     receive,
@@ -50,6 +51,18 @@ class ReceiptChecks(TestCase):
         if status != 409:
             response["receipt"] = "receipt"
         self.pair.confirm(self.primary, "token", digest, response)
+
+    def test_an_ordinary_standby_error_cannot_retry_a_write(self):
+        session = Mock()
+        with (
+            patch(
+                "inventory_core.receiver.transaction",
+                side_effect=StoreFault("standby_guard"),
+            ) as begin,
+            self.assertRaises(StoreFault),
+        ):
+            _commit(None, [Mock()], session, 0, grouped=True)
+        begin.assert_called_once()
 
     def test_one_guarded_read_per_node_for_every_result(self):
         self.confirm()
@@ -1039,7 +1052,33 @@ class Streaming(TestCase):
 
         return root, body, reg, path, cfg
 
+    def test_prewrite_guard_cannot_outlive_the_group_deadline(self):
+        with temporary_cluster() as lab:
+            root, _, _, _, cfg = self.reviewer(lab)
+            with (
+                closing(Session(cfg)) as worker,
+                patch.object(
+                    worker.pair, "guard", side_effect=StoreFault("standby_guard")
+                ) as probe,
+                patch("inventory_core.replication.time") as clock,
+            ):
+                clock.monotonic.side_effect = [1.0, 7.6]
+                review = Mock(ordered=False)
+                with self.assertRaises(StoreFault) as caught:
+                    _commit(root, [review], worker, 0, grouped=True)
+                self.assertEqual(caught.exception.cause, "standby_guard")
+                clock.sleep.assert_called_once()
+                probe.assert_called_once()
+                review.write.assert_not_called()
+                self.assertEqual(lab.compare(), 0)
+
+    def test_paused_replay_before_group_write_releases_the_lock(self):
+        self.check_group_pause("guard", 1)
+
     def test_paused_replay_after_group_commit_rechecks_on_the_same_pair(self):
+        self.check_group_pause("confirm", 0)
+
+    def check_group_pause(self, method, pause_at):
         with temporary_cluster() as lab:
             root, body, reg, _, cfg = self.reviewer(lab)
             source = bytearray([2])
@@ -1048,13 +1087,13 @@ class Streaming(TestCase):
                 frame = f"{PIN} {message}\n".encode() + body
                 source += len(frame).to_bytes(4, "big") + frame
             with closing(Session(cfg)) as worker, ThreadPoolExecutor(1) as pool:
-                original = worker.pair.confirm
+                original = getattr(worker.pair, method)
                 checks = []
                 observed = threading.Event()
                 output = io.BytesIO()
 
                 def pause_once(*args, **kwargs):
-                    if not checks:
+                    if len(checks) == pause_at:
                         lab.pause()
                     checks.append((worker.conn, worker.pair.replica))
                     try:
@@ -1065,7 +1104,7 @@ class Streaming(TestCase):
                         raise
 
                 with (
-                    patch.object(worker.pair, "confirm", side_effect=pause_once),
+                    patch.object(worker.pair, method, side_effect=pause_once),
                     patch.object(worker, "execute", wraps=worker.execute) as execute,
                 ):
                     future = pool.submit(
@@ -1078,6 +1117,22 @@ class Streaming(TestCase):
                     )
                     try:
                         self.assertTrue(observed.wait(10))
+                        if method == "guard":
+                            wait_for(
+                                lambda: lab.sql(
+                                    lab.primary,
+                                    "SELECT NOT EXISTS (SELECT 1 FROM pg_locks "
+                                    "WHERE relation='inventory.deliveries'::regclass "
+                                    "AND granted AND mode='RowExclusiveLock')",
+                                )
+                            )
+                            self.assertEqual(
+                                lab.sql(
+                                    lab.primary,
+                                    "SELECT count(*) FROM inventory.deliveries",
+                                ),
+                                0,
+                            )
                         self.assertEqual(output.getvalue(), b"")
                     finally:
                         lab.resume()

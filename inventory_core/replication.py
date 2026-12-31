@@ -73,6 +73,13 @@ def validate(raw):
     return raw
 
 
+def wait_for_standby(delay, deadline):
+    if time.monotonic() + delay >= deadline:
+        return False
+    time.sleep(delay)
+    return time.monotonic() < deadline
+
+
 class Pair:
     def __init__(self, driver, config):
         self.driver = driver
@@ -153,13 +160,9 @@ class Pair:
                 self.confirm(primary, token, digest, response)
                 return waited
             except StoreFault as fault:
-                if (
-                    fault.cause != "standby_guard"
-                    or time.monotonic() + delay >= deadline
+                if fault.cause != "standby_guard" or not wait_for_standby(
+                    delay, deadline
                 ):
-                    raise
-                time.sleep(delay)
-                if time.monotonic() >= deadline:
                     raise
                 waited = True
                 delay = min(delay * 2, 0.5)
