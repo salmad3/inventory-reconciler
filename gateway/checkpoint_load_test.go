@@ -610,6 +610,46 @@ func (d *service) exerciseSources(t *testing.T, p stage, sources []*checkpointTr
 	return resumed, false
 }
 
+// The fenced candidate can already hold a receipt a sender has never
+// seen. Match it to the final journal by value. Report only aggregate counts.
+type candidateAudit struct {
+	remaining   map[string]bool
+	Attempts    int `json:"attempts"`
+	Deliveries  int `json:"deliveries"`
+	OnCandidate int `json:"on_candidate"`
+	Created     int `json:"created"`
+	Replayed    int `json:"replayed"`
+}
+
+func (a *candidateAudit) observe(e entry) error {
+	present := a.remaining[e.Receipt]
+	delete(a.remaining, e.Receipt)
+	if e.Unavailable == 0 {
+		return nil
+	}
+	switch e.Code {
+	case 201:
+		a.Created++
+	case 200:
+		a.Replayed++
+	default:
+		return errors.New("unverified delivery after a 503")
+	}
+	a.Attempts += e.Unavailable
+	a.Deliveries++
+	if present {
+		a.OnCandidate++
+	}
+	return nil
+}
+
+func (a *candidateAudit) complete() error {
+	if len(a.remaining) != 0 {
+		return errors.New("candidate receipt missing from final journals")
+	}
+	return nil
+}
+
 func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*checkpointTrace, senders []*loadSender, start time.Time, resumed int) {
 	t.Helper()
 	count := p.seconds * p.rate
@@ -622,6 +662,13 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 	var earlyStamps int
 	var feedPeak, stalls int
 	var longest time.Duration
+	var cutover candidateAudit
+	if p.name == "checkpoint-cutover" {
+		if d.lab == nil || len(d.lab.candidateReceipts) == 0 {
+			t.Fatal("missing fenced candidate receipts")
+		}
+		cutover.remaining = d.lab.candidateReceipts
+	}
 	for _, src := range sources {
 		if w := src.feed; w != nil {
 			feedPeak = max(feedPeak, w.peak)
@@ -644,6 +691,11 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 				e, err := j.current(uuid(i + 1))
 				if err != nil || e.State != "confirmed" || e.SourceLine != int64(n+1) || e.ReceivedAt == 0 {
 					return errBox
+				}
+				if cutover.remaining != nil {
+					if err := cutover.observe(e); err != nil {
+						return err
+					}
 				}
 				answers[i] = e.Receipt
 				accepted[i], complete[i] = src.accepted[n], src.complete[n]
@@ -703,6 +755,8 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 				(checks["rejoin_bytes"] > 0) != (checks["wal_rejoined"] == 1) || (!d.lab.rejoin && checks["wal_rejoined"] != 0) {
 				t.Fatal("unverified replication recovery")
 			}
+			check(t, cutover.complete())
+			result["resolved_503"] = cutover
 			result["planned_handoff"] = d.lab.planned
 			result["drained_watches"] = d.lab.drain
 			result["partition_checks"] = d.lab.partitionChecks
@@ -749,6 +803,7 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 		result["lines_advanced_by_sender"] = folded
 		result["checkpoint_poll_writes"] = saves
 		result["slowest_confirmations"] = checkpointTail(complete, clocks)
+		result["arrivals_5s"] = arrivalTail(p.rate, complete)
 		result["source_5s"] = checkpointFlow(p.rate, clocks, complete)
 		result["producer_5s"] = producerWindows(sources, start)
 		if dwell := os.Getenv("LOAD_COMMIT_WAIT"); dwell != "" {
@@ -863,5 +918,23 @@ func TestJournalClockAnchorsToProducerHandoff(t *testing.T) {
 		if _, err := offer.delivery(bad, 20*time.Millisecond); err == nil {
 			t.Fatal("accepted invalid journal time")
 		}
+	}
+}
+
+func TestCandidateAuditResolvesUnavailableDeliveries(t *testing.T) {
+	a := candidateAudit{remaining: map[string]bool{"saved": true, "uncertain": true}}
+	check(t, a.observe(entry{Receipt: "saved", Code: 201}))
+	if a.complete() == nil {
+		t.Fatal("lost an unacknowledged candidate receipt")
+	}
+	check(t, a.observe(entry{Receipt: "uncertain", Code: 200, Unavailable: 2}))
+	check(t, a.observe(entry{Receipt: "later", Code: 201, Unavailable: 1}))
+	check(t, a.observe(entry{Receipt: "retried", Code: 200, Unavailable: 1}))
+	check(t, a.complete())
+	if a.Attempts != 4 || a.Deliveries != 3 || a.OnCandidate != 1 || a.Created != 1 || a.Replayed != 2 {
+		t.Fatal(a)
+	}
+	if a.observe(entry{Receipt: "refused", Code: 503, Unavailable: 1}) == nil {
+		t.Fatal("refusal counted as a receipt")
 	}
 }

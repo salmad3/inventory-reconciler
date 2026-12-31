@@ -280,26 +280,27 @@ func TestHandlerTimesExcludeInterruptedLogWrites(t *testing.T) {
 // The supervisor creates its own three disposable clusters. Its pipe accepts
 // only named actions and never takes a path to an operator database.
 type failoverLab struct {
-	planned         bool
-	drain           bool
-	rejoin          bool
-	fenceAfter      time.Time
-	input           io.WriteCloser
-	output          *json.Decoder
-	other           *service
-	confirmed       int
-	prePromotion    int
-	blockedStarts   int
-	partitionChecks map[string]int
-	walSync         string
-	walCompression  string
-	separateWAL     bool
-	bufferMB        int
-	primarySetupMS  int
-	linkTimeouts    int
-	waits           map[int]map[string]int
-	storage         map[int]map[string]int
-	events          []map[string]any
+	planned           bool
+	drain             bool
+	rejoin            bool
+	fenceAfter        time.Time
+	input             io.WriteCloser
+	output            *json.Decoder
+	other             *service
+	confirmed         int
+	prePromotion      int
+	candidateReceipts map[string]bool
+	blockedStarts     int
+	partitionChecks   map[string]int
+	walSync           string
+	walCompression    string
+	separateWAL       bool
+	bufferMB          int
+	primarySetupMS    int
+	linkTimeouts      int
+	waits             map[int]map[string]int
+	storage           map[int]map[string]int
+	events            []map[string]any
 }
 
 func prepareReplication(t *testing.T, s *site, partitions bool) *failoverLab {
@@ -447,8 +448,12 @@ func (l *failoverLab) verifyCandidate(t *testing.T, senders []*loadSender) {
 	_, _, receipts := l.change(t, "fence")
 	candidate := make(map[string]bool, len(receipts))
 	for _, v := range receipts {
+		if !receiptPattern.MatchString(v) || candidate[v] {
+			t.Fatal("invalid or duplicate candidate receipt")
+		}
 		candidate[v] = true
 	}
+	l.candidateReceipts = candidate
 	for _, s := range senders {
 		check(t, s.box.groupTx(false, func(j journal) error {
 			return j.confirmed.ForEach(func(key, value []byte) error {

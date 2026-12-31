@@ -592,3 +592,49 @@ func checkpointFlow(rate int, clocks []deliveryClock, complete []time.Duration) 
 	}
 	return windows
 }
+
+func TestArrivalTailUsesOriginalScheduleThroughRecovery(t *testing.T) {
+	// At 20/s, line 101 falls exactly on the boundary. Its delay ties
+	// with an earlier sample but it still belongs to the next interval.
+	confirmations := make([]time.Duration, 201)
+	confirmations[99], confirmations[100] = 11*time.Second, 11*time.Second
+	confirmations[0] = 5 * time.Second
+	confirmations[200] = 15 * time.Second
+	rows := arrivalTail(20, confirmations)
+	if len(rows) != 3 || rows[0].Tail != 1 || rows[5].Tail != 1 || rows[10].Tail != 1 || rows[0].Late != 1 || rows[5].Late != 1 || rows[10].Late != 1 || rows[10].P99 != 15000 || rows[0].P99 != 5000 {
+		t.Fatal(rows)
+	}
+	if confirmations[0] != 5*time.Second || confirmations[99] != 11*time.Second {
+		t.Fatal("reordered scheduled confirmations")
+	}
+}
+
+// A checkpoint can advance after arrivals end. Charge each latency to
+// the original due time so a stall cannot disappear into the drain.
+type arrivalWindow struct {
+	P99  float64 `json:"confirmation_p99_ms"`
+	Tail int     `json:"in_slowest_percent"`
+	Late int     `json:"over_five_seconds"`
+}
+
+func arrivalTail(rate int, confirmed []time.Duration) map[int]arrivalWindow {
+	width := 5 * rate
+	rows := make(map[int]arrivalWindow)
+	for start := 0; start < len(confirmed); start += width {
+		batch := confirmed[start:min(start+width, len(confirmed))]
+		row := arrivalWindow{P99: percentile(batch, .99)}
+		for _, elapsed := range batch {
+			if elapsed > 5*time.Second {
+				row.Late++
+			}
+		}
+		rows[start/rate] = row
+	}
+	for _, i := range slowest(confirmed) {
+		bucket := i / width * 5
+		row := rows[bucket]
+		row.Tail++
+		rows[bucket] = row
+	}
+	return rows
+}
