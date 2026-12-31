@@ -8,6 +8,7 @@ import (
 )
 
 type delivery struct {
+	permit  permit
 	ctx     context.Context
 	pin, id string
 	body    []byte
@@ -141,11 +142,15 @@ func (pool *workerPool) drainGroups(w worker) {
 		pool.waiting = slices.Delete(pool.waiting, 0, n)
 		pool.mu.Unlock()
 		batch = slices.DeleteFunc(batch, func(r *delivery) bool {
-			if r.ctx.Err() == nil {
-				return false
+			if r.ctx.Err() != nil {
+				r.done <- queueInterrupted(r.ctx)
+				return true
 			}
-			r.done <- queueInterrupted(r.ctx)
-			return true
+			if !r.permit.current() {
+				r.done <- decision{deferred: true}
+				return true
+			}
+			return false
 		})
 		if len(batch) == 0 {
 			continue
@@ -167,6 +172,13 @@ func (pool *workerPool) drainGroups(w worker) {
 		results := pool.execute(ctx, w, batch)
 		if cancel != nil {
 			cancel()
+		}
+		// Publish a storage outage before the next batch can dispatch.
+		// The handler's later completion is stale and cannot reopen the gate.
+		for i, r := range batch {
+			if r.permit.gate != nil && storageOutage(results[i]) {
+				r.permit.gate.complete(r.permit, results[i])
+			}
 		}
 		for i, r := range batch {
 			r.done <- results[i]

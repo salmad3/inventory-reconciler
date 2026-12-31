@@ -367,3 +367,33 @@ func TestCommitPersistentJournalRefusesWAL(t *testing.T) {
 		t.Fatal("failed preflight damaged the WAL index")
 	}
 }
+
+// A caller can pass admission before the preceding commit loses its connection.
+// The second batch must return to the check without reaching the worker.
+func TestQueuedGroupStopsAtStorageFailure(t *testing.T) {
+	var gate storageGate
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	lease, ok := gate.enter(ctx, time.Now().Add(time.Second))
+	if !ok {
+		t.Fatal("no initial permit")
+	}
+	helper := filepath.Join(t.TempDir(), "worker")
+	check(t, os.WriteFile(helper, []byte(`#!/bin/sh
+printf '%s\n' '{"sequence":1,"status":503,"cause":"database_connection","deferred":true}' '{"sequence":2,"status":403}'
+cat >/dev/null
+`), 0700))
+	// Separate these callers by the group byte limit, without a second queue.
+	pool := new(workerPool)
+	defer pool.close()
+	first := &delivery{ctx: ctx, permit: lease, pin: "a", id: uuid(1), body: make([]byte, maxBody), done: make(chan decision, 1)}
+	second := &delivery{ctx: ctx, permit: lease, pin: "b", id: uuid(2), body: []byte("b"), done: make(chan decision, 1)}
+	pool.waiting = []*delivery{first, second}
+	pool.drainGroups(worker{python: helper, state: filepath.Dir(helper), groups: true})
+	if r := <-first.done; r.Cause != "database_connection" || r.deferred {
+		t.Fatal("uncertain write deferred", r)
+	}
+	if r := <-second.done; !r.deferred || r.Receipt != "" {
+		t.Fatal("queued request crossed closed gate", r)
+	}
+}

@@ -13,6 +13,7 @@ import (
 )
 
 const workerLifetime = 256
+const workerBudget = 9 * time.Second
 
 type worker struct {
 	volumes                storageChecks
@@ -299,8 +300,8 @@ func interrupted(ctx context.Context) decision {
 	return decision{Status: 503, Cause: cause}
 }
 
-func (pool *workerPool) submit(parent context.Context, w worker, pin, id string, data []byte) decision {
-	ctx, cancel := context.WithTimeout(parent, 9*time.Second)
+func (pool *workerPool) dispatch(parent context.Context, w worker, pin, id string, data []byte, p permit) decision {
+	ctx, cancel := context.WithTimeout(parent, workerBudget)
 	defer cancel()
 	if ctx.Err() != nil {
 		return interrupted(ctx)
@@ -308,7 +309,7 @@ func (pool *workerPool) submit(parent context.Context, w worker, pin, id string,
 	if len(data) > maxBody {
 		return decision{Status: 413}
 	}
-	r := &delivery{ctx: ctx, pin: pin, id: id, body: data}
+	r := &delivery{ctx: ctx, permit: p, pin: pin, id: id, body: data}
 	if w.groups {
 		return pool.enqueue(w, r)
 	}

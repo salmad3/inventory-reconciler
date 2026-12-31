@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log"
@@ -37,11 +38,12 @@ func (l lockWaits) valid() bool {
 }
 
 type decision struct {
-	Locks   lockWaits `json:"lock_waits,omitzero"`
-	Status  int       `json:"status"`
-	Receipt string    `json:"receipt"`
-	Cause   string    `json:"cause,omitempty"`
-	Retries int       `json:"retries,omitempty"`
+	deferred bool      // Local queue state, never accepted from a worker.
+	Locks    lockWaits `json:"lock_waits,omitzero"`
+	Status   int       `json:"status"`
+	Receipt  string    `json:"receipt"`
+	Cause    string    `json:"cause,omitempty"`
+	Retries  int       `json:"retries,omitempty"`
 }
 
 type acknowledgment struct {
@@ -102,10 +104,12 @@ func (g *gateway) process(w http.ResponseWriter, r *http.Request) (string, decis
 		current, valid := g.keys.authenticate(r.TLS, g.backend.state)
 		return valid && current == pin
 	}
-	result := g.storage.deliver(ctx, deadline, g.backend.probe, authorize, func() decision {
+	result := g.storage.deliver(ctx, deadline, g.backend.probe, authorize, func(ctx context.Context, p permit) decision {
 		started := time.Now()
-		reply := g.pool.submit(ctx, g.backend, pin, id, data)
-		g.slots.observe(started, reply)
+		reply := g.pool.dispatch(ctx, g.backend, pin, id, data, p)
+		if !reply.deferred {
+			g.slots.observe(started, reply)
+		}
 		return reply
 	})
 	return id, result

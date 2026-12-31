@@ -208,7 +208,7 @@ func TestRetryOnlyReadOnlyStandbyLookup(t *testing.T) {
 			res := gate.deliver(t.Context(), time.Now().Add(time.Second),
 				func(context.Context) bool { checks++; return true },
 				func() bool { grants++; return !tc.revoked },
-				func() decision {
+				func(context.Context, permit) decision {
 					attempts++
 					if attempts == 1 {
 						return decision{Status: 503, Cause: tc.cause}
@@ -228,7 +228,7 @@ func TestStandbyLookupKeepsOriginalDeadline(t *testing.T) {
 			var g storageGate
 			end := time.Now().Add(time.Second)
 			calls := 0
-			result := g.deliver(t.Context(), end, func(context.Context) bool { return ready }, func() bool { return true }, func() decision {
+			result := g.deliver(t.Context(), end, func(context.Context) bool { return ready }, func() bool { return true }, func(context.Context, permit) decision {
 				calls++
 				return decision{Status: 503, Cause: "standby_lookup"}
 			})
@@ -250,4 +250,37 @@ func TestLookupLabelsRequireReadOnlyGroup(t *testing.T) {
 			t.Fatal("success with a failed lookup")
 		}
 	}
+}
+
+func TestQueuedWorkRechecksStorageAndAuthorization(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			ready, authorized bool
+			want              int
+		}{
+			{true, true, 201}, {true, false, 403}, {false, true, 503},
+		} {
+			var g storageGate
+			start := time.Now()
+			probes, calls, verified := 0, 0, 0
+			result := g.deliver(t.Context(), start.Add(time.Second),
+				func(context.Context) bool { probes++; return tc.ready },
+				func() bool { verified++; return tc.authorized },
+				func(ctx context.Context, p permit) decision {
+					calls++
+					if calls == 1 {
+						g.complete(p, decision{Status: 503, Cause: "database_connection"})
+						return decision{deferred: true}
+					}
+					end, ok := ctx.Deadline()
+					if calls > 2 || !ok || end.After(start.Add(9*time.Second)) || verified != 1 || !tc.ready || !tc.authorized {
+						t.Fatal("unsafe dispatch")
+					}
+					return decision{Status: 201, Receipt: "ok"}
+				})
+			if result.Status != tc.want || probes < 1 || (!tc.ready && time.Since(start) != time.Second) || !tc.authorized && verified != 1 {
+				t.Fatal(tc, result, probes, calls, verified)
+			}
+		}
+	})
 }

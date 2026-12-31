@@ -40,15 +40,26 @@ type storageGate struct {
 }
 
 type permit struct {
+	gate       *storageGate
 	generation uint64
 	waited     bool
 	probe      bool
 }
 
-// In the healthy state no timer or channel is needed. A stale completion
-// cannot reset the cooldown or release the next generation's waiters.
+// Waiting in a commit queue can outlive the storage check. Only the
+// queue may defer an unsent request. A worker response is never proof.
+func (p permit) current() bool {
+	if p.gate == nil {
+		return true
+	}
+	p.gate.mu.Lock()
+	defer p.gate.mu.Unlock()
+	return p.generation == p.gate.generation
+}
+
+// In the healthy state no timer or channel is needed.
 func (g *storageGate) enter(ctx context.Context, deadline time.Time) (permit, bool) {
-	var p permit
+	p := permit{gate: g}
 	for {
 		g.mu.Lock()
 		p.generation = g.generation
@@ -110,10 +121,10 @@ func (g *storageGate) await(ctx context.Context, deadline time.Time, ready func(
 	}
 }
 
-// Only a failed read-only standby lookup can re-enter the gate. Reuse
+// Only unsent work or a failed read-only standby lookup can re-enter. Reuse
 // the original admission slot and deadlines. A connection failure may be
 // a topology change. Leave that recovery to the sender and its pinned route.
-func (g *storageGate) deliver(ctx context.Context, deadline time.Time, ready func(context.Context) bool, authorized func() bool, submit func() decision) decision {
+func (g *storageGate) deliver(ctx context.Context, deadline time.Time, ready func(context.Context) bool, authorized func() bool, submit func(context.Context, permit) decision) decision {
 	retry := false
 	for {
 		p, ok := g.await(ctx, deadline, ready)
@@ -129,7 +140,21 @@ func (g *storageGate) deliver(ctx context.Context, deadline time.Time, ready fun
 			g.complete(p, denied)
 			return denied
 		}
-		result := submit()
+		workerEnd := time.Now().Add(workerBudget)
+		result := submit(ctx, p)
+		if result.deferred {
+			slog.Info("queued dispatch deferred")
+			if retry || p.waited || !time.Now().Before(deadline) {
+				return decision{Status: 503, Cause: "storage_wait_timeout"}
+			}
+			// Recheck the grant and the store outside the commit queue. Include
+			// time already spent in that queue in the original worker budget.
+			var stop context.CancelFunc
+			ctx, stop = context.WithDeadline(ctx, workerEnd)
+			defer stop()
+			retry = true
+			continue
+		}
 		g.complete(p, result)
 		if retry || p.waited || deliveryCause(result) != "standby_lookup" || !time.Now().Before(deadline) {
 			return result
@@ -139,13 +164,16 @@ func (g *storageGate) deliver(ctx context.Context, deadline time.Time, ready fun
 	}
 }
 
-func (g *storageGate) complete(p permit, r decision) {
-	var outage bool
+func storageOutage(r decision) bool {
 	switch deliveryCause(r) {
 	case "connection_lookup", "standby_lookup", "database_connection", "database_shutdown", "database_starting", "primary_guard", "standby_guard":
-		outage = true
+		return true
 	}
-	g.finish(p, outage, (r.Status == 200 || r.Status == 201) && r.Receipt != "")
+	return false
+}
+
+func (g *storageGate) complete(p permit, r decision) {
+	g.finish(p, storageOutage(r), (r.Status == 200 || r.Status == 201) && r.Receipt != "")
 }
 
 func (g *storageGate) finish(p permit, outage, confirmed bool) {

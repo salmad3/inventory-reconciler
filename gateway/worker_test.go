@@ -107,3 +107,7 @@ func TestWarmRejectsWrongStore(t *testing.T) {
 		t.Fatal("published incomplete workers")
 	}
 }
+
+func (pool *workerPool) submit(parent context.Context, w worker, pin, id string, data []byte) decision {
+	return pool.dispatch(parent, w, pin, id, data, permit{})
+}
