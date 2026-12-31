@@ -65,9 +65,17 @@ To test [checkpoints written with receipts](../README.md#resume-a-retained-sourc
 
 By default, `checkpoint-cutover` severs the client and replication connections together. To exercise a [planned handoff](../recovery.md#how-the-local-fence-works) instead, run that profile separately with `LAB_WAL_HANDOFF=1`. The writer must still have a working replication connection. Check `planned_handoff` and the `handoff` event before comparing the two runs.
 
+For an abrupt partition with a recoverable replication link, set `LAB_WAL_REJOIN=1` on `checkpoint-cutover` alone. After six seconds of isolation, the lab checks for a replay gap before fencing. A positive gap triggers a [replication-only reconnect](../recovery.md#how-the-local-fence-works). Clients stay disconnected. Under `partition_checks`, look for `rejoin_checks=1`, the initial gap in `rejoin_bytes` and `wal_rejoined=1` if the lab restored the link. Leave the option off to test a permanent partition.
+
 For a coordinated stop, add `LAB_DRAIN_HANDOFF=1` to the planned run. The driver signals every [watcher](../README.md#queue-a-review-for-durable-delivery) at second 104, waits for each to finish its current attempt and then disconnects the writer. It keeps the writer isolated for at least six seconds before fencing. Watchers restart after promotion and both gateway restarts. Check `drained_watches` and the `drain` event. Arrivals continue throughout.
 
-The driver syncs 16 private [source files](../README.md#resume-a-retained-source) before timing begins. Set `OUTBOX_RATE` from 16 to 160 reviews per second across all sources. Each producer uses a four-entry window, a 500 ms group wait and a 45-second capacity budget. Each consumer can make up to 40 attempts per second.
+The driver syncs 16 private [source files](../README.md#resume-a-retained-source) before timing begins. Set `OUTBOX_RATE` from 16 to 160 reviews per second across all sources. Each producer waits up to 500 ms to form a group and up to 45 seconds for space. Use these settings to compare the amount of work each sender takes on with the rate at which the receiver can confirm it.
+
+| Setting | Default | Range per source |
+| --- | --- | --- |
+| `LOAD_INGEST_WINDOW` | 4 | 1 to 8 pending reviews, up to `LOAD_MAX_AHEAD` when set |
+| `LOAD_SENDER_RATE` | 40 | 1 to 40 HTTP attempts per second |
+| `LOAD_FLUSH_AFTER` | 250 ms | `1ms` to `1s` for the [age of the oldest unsaved reply](../README.md#commit-a-group) before another send |
 
 Set `LOAD_MAX_AHEAD=12` to pause each source 12 lines beyond the last consecutive receipt the observer verified. The driver also sets [`ingest -max-ahead`](../README.md#resume-a-retained-source) to the same limit. Choose 4 to 4096 lines per source or leave the variable unset. A 45-second wait for checkpoint progress counts as a capacity timeout.
 
@@ -118,7 +126,7 @@ The `CHECKPOINT` line measures time from scheduled arrival. `receipt_p99_ms` end
 
 With `LOAD_TIMINGS=1`, `slowest_confirmations` tracks the 1% of reviews that took longest to confirm. The means cover the wait until the producer records its enqueue timestamp, the journal write and queue delay including retries, the last HTTP attempt and the wait for the observer. The producer timestamps each entry to the millisecond before syncing it.
 
-The report splits the first interval into time before the driver attempts to feed the line (`before_pipe_mean_ms`), time writing it to the producer pipe (`pipe_write_mean_ms`) and time from that write to the journal timestamp (`after_pipe_mean_ms`). Replay preserves the first successful handoff. If the producer timestamps a line before the driver sees the write return, the report caps the intervals at the journal timestamp and increments `pipe_overlaps`.
+The report splits the first interval into time before the driver attempts to feed the line (`before_pipe_mean_ms`), time writing it to the producer pipe (`pipe_write_mean_ms`) and time from that write to the journal timestamp (`after_pipe_mean_ms`). Two measurements explain the time before the pipe. `late_at_source_mean_ms` measures how late the driver was when it reached the line. `credit_wait_mean_ms` measures how long that line then waited for checkpoint progress. Both are already part of `before_pipe_mean_ms`, which also includes reading the line. Replay preserves the first successful handoff. If the producer timestamps a line before the driver sees the write return, the report caps the intervals at the journal timestamp and increments `pipe_overlaps`.
 
 The driver uses a monotonic clock for arrivals and observations. It reads the wall clock just before each successful write to align the producer's journal and reply times with that schedule. `early_journal_stamps` counts journal timestamps that would appear at least a millisecond early against the initial wall clock. If the times still disagree at handoff, the drill checks receipts and replicas, then fails without reporting latency.
 
@@ -224,6 +232,7 @@ The receipt clock starts at scheduled arrival and stops when the sender validate
 | `sender_timings.post.outcomes` | Completed sender attempts, including 503s, 429s and attempts with no HTTP status. An interrupted process can lose its last timing sample. |
 | `sender_timings.post.outcomes_5s` | Sender attempts by completion time, including the drain. The keys give the start of each five-second interval in seconds. |
 | `refusals_5s` | Reasons the gateways logged a 429 or 503 in each interval. A disconnected sender can miss the response. The windows cannot pair individual attempts. |
+| `queue_deferrals` | Requests the gateway pulled from the commit queue because an earlier group reported a storage failure. The worker never saw these requests on that pass. |
 | `standby_deferrals` | Requests that returned to the storage check after a read-only standby lookup failed. These can still succeed. |
 | `diagnostics` and `probe_checks` | Gateway failure causes and internal transaction retries by gateway, followed by separate totals for read-only checks. |
 

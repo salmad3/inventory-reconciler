@@ -15,6 +15,27 @@ In separate tests of the [shutdown audit](README.md#after-a-drain-timeout), a lo
 | SQLite | 270 | 292 | 5 | 1 | 86 |
 | PostgreSQL | 266 | 290 | 3 | 3 | 88 |
 
+## Source backlog during failover
+
+In the [133.80 s handoff](#postgresql-log-placement-and-handoff), the slowest 1% of reviews spent an average of 128.82 s waiting for the driver to start writing them to the producer. The last HTTP attempt averaged 344 ms. In the same trial, both PostgreSQL receivers still had over 5,500 reviews outstanding when arrivals stopped.
+
+The [driver](README.md#reading-the-checkpoint-report) measures how far behind schedule it was when it reached each line and how long the line then waited for checkpoint progress. In the first handoff below, those waits averaged 14.45 s and 0.56 s for the slowest 1%. With larger batches and slower sends, they fell to 0.54 s and 0.16 s. The wait in the sender queue rose from 1.49 s to 7.13 s.
+
+Each trial repeated the [four workloads](#competing-writers-and-source-limits) on one SSD. No source could advance more than 12 lines past its verified checkpoint. Both PostgreSQL receivers used a 25 ms commit wait. The [paced senders](README.md#recovery-during-sustained-arrivals) allowed eight pending reviews instead of four, capped attempts at eight per second instead of 40 and raised the [receipt save threshold](../README.md#commit-a-group) from 250 ms to one second. The table gives PostgreSQL confirmation p99 from scheduled arrival and attempt counts across both routes.
+
+| Senders | Planned | Sudden | HTTP 503 | HTTP 429 | No status |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original | 19.86 s | 19.69 s | 13 | 19 | 304 |
+| Paced | 10.15 s | 9.99 s | 20 | 3 | 306 |
+| Original with competing writes | 42.21 s | 38.03 s | 7 | 31 | 301 |
+| Paced with competing writes | 35.90 s | 40.80 s | 10 | 39 | 295 |
+
+In the last two trials, four SQLite writers each tried to replace an 8 KiB row every 100 ms on the log filesystem from second 115 to 220. They completed 2,111 and 1,692 commits respectively. Mean log sync time on the sudden route rose from 52.85 to 59.94 ms during seconds 115–180. In the last sudden partition, the driver reached the slowest 1% of reviews an average of 33.06 s late. With pacing, p99 fell on the planned route and rose on the sudden route.
+
+In the [earlier sudden partition](#postgresql-log-placement-and-handoff), five of the 15 HTTP 503s came from failed receipt lookups and ten from database connections that broke without a verified outcome. The [queue check](../commits.go) deferred three unsent requests in the first trial with competing writes and none in the second. Database connection failures during sudden isolation accounted for all 17 HTTP 503s across those two trials. A lost connection can leave the outcome uncertain. The sender retries with the original ID and bytes.
+
+Each trial verified all 43,200 receipts and both PostgreSQL replicas. The first trial with competing writes missed the [recovery target](README.md#reading-the-checkpoint-report) on one SQLite receiver. It still had 278 reviews outstanding when arrivals stopped and took another 7.66 s to confirm them. All four receivers met the target in the final trial.
+
 ## PostgreSQL log placement and handoff
 
 For a planned handoff, [let each sender finish its current request](../README.md#queue-a-review-for-durable-delivery) before disconnecting the writer. In both full trials with that stop, the planned route recorded no 503s, 429s or attempts without an HTTP status between seconds 100 and 115. In the same interval, the final sudden partition produced 15 HTTP 503s and three HTTP 429s. Another 22 attempts returned no status.
@@ -33,7 +54,13 @@ The [placement test](README.md#separate-storage) put the PostgreSQL write-ahead 
 
 Only the final trial met the [recovery target](README.md#reading-the-checkpoint-report) on all four receivers. It verified all 43,200 receipts and both replicas. The SQLite p99s were 15.40 and 15.63 s. For the slowest 1% of PostgreSQL reviews, the largest delay came before the driver handed work to the producer. That wait averaged 23.97 s in the planned handoff and 22.50 s in the sudden partition.
 
-The first trials with a 1 s admission wait and a 25 ms commit wait each blocked one promotion. Their disconnected standbys still had 712 and 32 bytes to replay, respectively. The table omits those pairs because the planned runs then faced less competition. In a separate cluster, disconnecting within one log record reproduced the 712-byte gap. A committed marker cleared it with the link intact. Both original cutovers remain unverified.
+The first trials with a 1 s admission wait and a 25 ms commit wait each blocked one promotion. Their disconnected standbys still had 712 and 32 bytes to replay, respectively. The table omits those pairs because the planned runs then faced less competition.
+
+### Incomplete log records
+
+A repeat blocked promotion with 72 bytes left to replay. The candidate held all 4,628 saved receipts. The gap stayed at 72 bytes through 285 samples with replay enabled and the link down.
+
+In fresh clusters, cutting a single log record at each of those byte offsets reproduced all three stalls. With the link down, the lab refused all three promotions. In separate trials, [reconnecting only the standby](../recovery.md#how-the-local-fence-works) let both followers replay a new marker. Each gap reached zero before fencing and promotion. The [recovery test](../../tests/test_replication.py) also checks that the promoted writer returns the original receipt on retry. The original cutovers remain unverified.
 
 ## Competing writers and source limits
 
