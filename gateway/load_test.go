@@ -187,7 +187,7 @@ func (d *service) start(t *testing.T) {
 		select {
 		case <-done:
 			d.cmd = nil
-			t.Fatalf("gateway exited before readiness after %v: %v", elapsed, d.exitErr)
+			t.Fatalf("gateway exited before readiness after %v (stage %s): %v", elapsed, startupStage(d.responses.raw.String()), d.exitErr)
 		default:
 			t.Fatalf("gateway not ready after %v: %v", elapsed, err)
 		}
@@ -196,6 +196,21 @@ func (d *service) start(t *testing.T) {
 	if elapsed > gatewayStartTarget {
 		// Keep the original miss red, but let the receipt audit finish first.
 		t.Cleanup(func() { t.Errorf("gateway startup exceeded %v: %v", gatewayStartTarget, elapsed) })
+	}
+}
+
+// Never include process output in a test failure.
+func startupStage(raw string) string {
+	trimmed := strings.TrimSuffix(raw, "\n")
+	switch trimmed[strings.LastIndexByte(trimmed, '\n')+1:] {
+	case "receiver preflight failed":
+		return "preflight"
+	case "receiver warmup failed":
+		return "warmup"
+	case "unable to bind private listener":
+		return "listen"
+	default:
+		return "unknown"
 	}
 }
 

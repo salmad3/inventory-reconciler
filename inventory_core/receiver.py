@@ -639,6 +639,28 @@ def stream_reviews(
     return 0
 
 
+def _startup_check(root, check):
+    """Retry only a read-only readiness check on an unchanged pair."""
+    cfg = database_config(root)
+    try:
+        return check()
+    except StoreFault as error:
+        if (
+            not cfg
+            or "primary" not in cfg
+            or error.cause
+            not in (
+                "database_connection",
+                "database_starting",
+            )
+        ):
+            raise
+        time.sleep(0.15)
+        if database_config(root) != cfg:
+            raise
+        return check()
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
@@ -677,8 +699,14 @@ def main():
                 return 1
             with closing(Session(config)) as session:
                 if args.announce:
-                    with session.transaction(False) as db:
-                        verify_store(db, secret(args.directory))
+
+                    def verify_session():
+                        with transaction(
+                            args.directory, write=False, session=session
+                        ) as db:
+                            verify_store(db, secret(args.directory))
+
+                    _startup_check(args.directory, verify_session)
                     announce()
                 return stream_reviews(
                     args.directory,
@@ -710,13 +738,20 @@ def main():
     if args.action == "receive":
         result = handle(args.directory, sys.stdin.buffer)
     else:
-        try:
-            result = admin(
+
+        def run_admin():
+            return admin(
                 args.directory,
                 args.action,
                 args.receipt,
                 persist_journal=args.persist_journal,
             )
+
+        try:
+            if args.action == "check":
+                result = _startup_check(args.directory, run_admin)
+            else:
+                result = run_admin()
         except (Invalid, Unavailable, OSError, sqlite3.Error):
             return 1
         if args.action == "check":

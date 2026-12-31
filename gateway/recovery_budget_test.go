@@ -87,3 +87,18 @@ func TestGatewayStartupStopsOnExitAndCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestStartupFailureAllowsOnlyKnownStages(t *testing.T) {
+	for raw, want := range map[string]string{
+		"receiver preflight failed\n":             "preflight",
+		"private\nreceiver warmup failed\n":       "warmup",
+		"private listener stopped unexpectedly\n": "unknown",
+		"receiver preflight failed\nprivate\n":    "unknown",
+		"private receiver warmup failed\n":        "unknown",
+		"unable to bind private listener\n":       "listen",
+	} {
+		if got := startupStage(raw); got != want {
+			t.Fatal("incorrect startup stage", got)
+		}
+	}
+}

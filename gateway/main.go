@@ -99,8 +99,11 @@ func serve(ctx context.Context, args []string) error {
 		return err
 	}
 	defer g.pool.close()
-	if !g.backend.ready(ctx) || !g.pool.warm(ctx, g.backend, *warm) {
+	if !g.backend.ready(ctx) {
 		return errors.New("receiver preflight failed")
+	}
+	if !g.pool.warm(ctx, g.backend, *warm) {
+		return errors.New("receiver warmup failed")
 	}
 	listener, err := net.Listen("tcp", address.String())
 	if err != nil {

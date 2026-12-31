@@ -10,13 +10,14 @@ from contextlib import closing, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from inventory_core.claims import _stage, conflicts
 from inventory_core.postgres import classify
 from inventory_core.receiver import (
     Denied,
     Unavailable,
+    _startup_check,
     admin,
     handle,
     receive,
@@ -35,6 +36,41 @@ MESSAGE = ident(99)
 def provision(path, obj):
     path.write_text(json.dumps(obj))
     path.chmod(0o600)
+
+
+class StartupChecks(TestCase):
+    def test_transient_probe_retries_once_on_the_same_pair(self):
+        cfg = {"primary": "first"}
+        for cause in ("database_connection", "database_starting"):
+            probe = Mock(side_effect=[StoreFault(cause), {"status": 200}])
+            with (
+                patch("inventory_core.receiver.database_config", return_value=cfg),
+                patch("inventory_core.receiver.time.sleep") as pause,
+            ):
+                self.assertEqual(_startup_check(None, probe), {"status": 200})
+                pause.assert_called_once()
+                self.assertEqual(probe.call_count, 2)
+
+    def test_probe_fails_closed_on_configuration_change_or_permanent_error(self):
+        cfg = {"primary": "first"}
+        for cause, after, attempts in (
+            ("primary_guard", cfg, 1),
+            ("standby_guard", cfg, 1),
+            ("statement_cancelled", cfg, 1),
+            ("database_connection", {"primary": "other"}, 1),
+            ("database_connection", cfg, 2),
+        ):
+            probe = Mock(side_effect=StoreFault(cause))
+            with (
+                self.subTest(cause=cause, after=after),
+                patch(
+                    "inventory_core.receiver.database_config", side_effect=[cfg, after]
+                ),
+                patch("inventory_core.receiver.time.sleep"),
+                self.assertRaises(StoreFault),
+            ):
+                _startup_check(None, probe)
+            self.assertEqual(probe.call_count, attempts)
 
 
 class Receiver(TestCase):
