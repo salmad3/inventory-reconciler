@@ -35,6 +35,11 @@ func TestRetainedLineMustMatchJournal(t *testing.T) {
 // Six lines missing from the last poll can represent four different states.
 // Build all four using real mTLS requests, a lost reply and an interrupted file.
 func TestRecoverInterruptedCheckpoint(t *testing.T) {
+	t.Run("poll", func(t *testing.T) { recoverInterruptedCheckpoint(t, false) })
+	t.Run("stream", func(t *testing.T) { recoverInterruptedCheckpoint(t, true) })
+}
+
+func recoverInterruptedCheckpoint(t *testing.T, stream bool) {
 	d := &service{site: setup(t), storage: loadStorage{source: t.TempDir(), senders: t.TempDir()}, binary: filepath.Join(t.TempDir(), "gateway")}
 	d.site.source = d.storage.source
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -97,7 +102,16 @@ func TestRecoverInterruptedCheckpoint(t *testing.T) {
 	window, err := newFeedWindow("4")
 	check(t, err)
 	srcs[11].feed = window
+	if stream {
+		srcs[11].fold = true
+		srcs[11].events = make(chan checkpointPageResult, checkpointPage)
+		senders[11].events = srcs[11].events
+		senders[11].fold = true
+	}
 	d.replayRetained(t, srcs, senders)
+	if stream && (srcs[11].folded != 6 || len(srcs[11].events) > 0) {
+		t.Fatal("missed recovery stream")
+	}
 	if window.peak > window.limit || window.through.Load() != 6 {
 		t.Fatal("did not recover the full bounded source")
 	}
@@ -205,7 +219,7 @@ func (d *service) replayRetained(t *testing.T, srcs []*checkpointTrace, senders 
 		s.start(t, d)
 	}
 	for _, src := range srcs {
-		if src.feed != nil {
+		if src.feed != nil || src.events != nil {
 			// A bounded producer needs progress while replaying the file.
 			workers++
 			go func() { done <- src.send(ctx) }()
@@ -238,6 +252,11 @@ func (d *service) replayRetained(t *testing.T, srcs []*checkpointTrace, senders 
 }
 
 func (p *checkpointTrace) waitForReceipts(ctx context.Context) error {
+	if p.events != nil {
+		// A restarted watch republishes the saved position. Keep reading
+		// while the producer replays, including when the file is unbounded.
+		return p.poll(ctx)
+	}
 	for {
 		raw, err := p.command(ctx, "checkpoint", "-advance").Output()
 		if err != nil {
