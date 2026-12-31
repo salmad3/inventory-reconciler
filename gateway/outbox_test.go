@@ -270,3 +270,53 @@ func TestOutboxIsolation(t *testing.T) {
 		t.Fatal("symlink followed")
 	}
 }
+
+func TestUnavailableAttemptsSurviveOtherRepliesAndReopen(t *testing.T) {
+	for _, grouped := range []bool{false, true} {
+		dir := filepath.Join(t.TempDir(), "queue")
+		b, err := createBox(dir, fingerprint([]byte("route")), grouped, groupSize)
+		check(t, err)
+		e, err := b.enqueue(uuid(1), []byte("review"))
+		check(t, err)
+		for i, code := range []int{503, 429, 0, 503, 200} {
+			result := attempt{code: code, err: errReply, retry: true}
+			if code == 200 {
+				result = attempt{code: code, ack: acknowledgment{e.ID, fingerprint([]byte("ack"))}}
+			}
+			check(t, b.finish(e, result))
+			b, err = openBox(dir)
+			check(t, err)
+			e, err = b.get(e.ID, false)
+			check(t, err)
+			want := 1
+			if i >= 3 {
+				want = 2
+			}
+			if e.Unavailable != want || e.Attempts != i+1 || e.Code != code {
+				t.Fatal(grouped, i, e.Unavailable, e.Attempts, e.Code)
+			}
+		}
+		if e.State != "confirmed" {
+			t.Fatal("missing receipt")
+		}
+	}
+}
+
+func TestUnavailableCountRequiresRoomForFinalReply(t *testing.T) {
+	box := testBox(t)
+	e, err := box.enqueue(uuid(1), []byte("review"))
+	check(t, err)
+	check(t, box.finish(e, attempt{code: 201, ack: acknowledgment{e.ID, fingerprint([]byte("ack"))}}))
+	e, err = box.get(e.ID, false)
+	check(t, err)
+	if e.Unavailable != 0 {
+		t.Fatal("unexpected 503")
+	}
+	for _, incorrect := range []int{-1, e.Attempts, e.Attempts + 1} {
+		e.Unavailable = incorrect
+		check(t, box.save(box.done, e))
+		if _, err := box.get(e.ID, false); !errors.Is(err, errBox) {
+			t.Fatalf("accepted %d unavailable attempts", incorrect)
+		}
+	}
+}

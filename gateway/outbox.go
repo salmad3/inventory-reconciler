@@ -40,6 +40,7 @@ type entry struct {
 	Body           []byte `json:"body,omitempty"`
 	State          string `json:"state"`
 	Attempts       int    `json:"attempts,omitempty"`
+	Unavailable    int    `json:"unavailable_attempts,omitempty"`
 	Next           int64  `json:"next_unix_ms,omitempty"`
 	Code           int    `json:"http_status,omitempty"`
 	Receipt        string `json:"receipt,omitempty"`
@@ -335,6 +336,9 @@ func (b *outbox) decode(dir, id string, data []byte) (entry, error) {
 	if err != nil || e.ID != id || !receiptPattern.MatchString(e.Digest) || e.Created <= 0 || e.Attempts < 0 {
 		return entry{}, errBox
 	}
+	if e.Unavailable < 0 || e.Unavailable > e.Attempts || (e.Unavailable > 0 && e.Unavailable == e.Attempts && e.Code != 503) {
+		return entry{}, errBox
+	}
 	if dir == b.done {
 		if e.State != "confirmed" || len(e.Body) != 0 || !receiptPattern.MatchString(e.Receipt) {
 			return entry{}, errBox
@@ -503,6 +507,11 @@ func (e *entry) advance(before entry, r attempt) error {
 		return errBox
 	}
 	e.Attempts++
+	// Preserve saved 503s through later transport errors, refusals and
+	// restarts. Only the last response controls delivery and retry timing.
+	if r.code == 503 {
+		e.Unavailable++
+	}
 	e.Next, e.Code = 0, r.code
 	if r.err == nil {
 		if (r.code != 200 && r.code != 201) || r.ack.Message != e.ID || !receiptPattern.MatchString(r.ack.Receipt) {
