@@ -61,7 +61,8 @@ type phaseSample struct {
 
 type senderSample struct {
 	phaseSample
-	Outcome string `json:"outcome,omitempty"`
+	Outcome  string `json:"outcome,omitempty"`
+	After503 string `json:"after_503,omitempty"`
 }
 
 func postOutcome(r attempt) string {
@@ -82,15 +83,36 @@ func postOutcome(r attempt) string {
 // These optional samples contain only durations, timestamps and fixed labels. Losing
 // a diagnostic write must never change the result of a committed delivery.
 func (d *consumer) observe(phase string, began time.Time) {
-	d.record(phase, began, "")
+	d.record(phase, began, "", "")
 }
 
-func (d *consumer) record(phase string, began time.Time, outcome string) {
+// Classify the next attempt against the same durable entry. A different
+// request on this route cannot resolve an earlier 503. Log no identifiers.
+func (d *consumer) recordPost(began time.Time, before entry, r attempt) {
+	if d.timings == nil {
+		return
+	}
+	outcome := postOutcome(r)
+	var after string
+	if before.Code == 503 {
+		after = outcome
+		if r.err == nil {
+			if r.code == 200 {
+				after = "replayed"
+			} else {
+				after = "created"
+			}
+		}
+	}
+	d.record("post", began, outcome, after)
+}
+
+func (d *consumer) record(phase string, began time.Time, outcome, after string) {
 	if d.timings == nil {
 		return
 	}
 	now := time.Now()
-	_ = d.timings.Encode(senderSample{phaseSample{phase, now.UnixMicro(), now.Sub(began).Microseconds()}, outcome})
+	_ = d.timings.Encode(senderSample{phaseSample{phase, now.UnixMicro(), now.Sub(began).Microseconds()}, outcome, after})
 }
 
 const defaultFlushAfter = 250 * time.Millisecond
@@ -321,7 +343,7 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 			r := d.send(attemptCtx, e, watch)
 			replied := time.Now()
 			cancel()
-			d.record("post", began, postOutcome(r))
+			d.recordPost(began, e, r)
 			if d.pace.start != 0 {
 				queued := index+1 < len(rows) || len(current.ids) > 0
 				d.pace.observe(replied, r, queued)

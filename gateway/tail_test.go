@@ -78,6 +78,7 @@ func phaseSummary(t *testing.T, senders []*loadSender, start time.Time, seconds 
 	t.Helper()
 	res := map[string]any{}
 	outcomes := map[string]int{}
+	after503 := map[string]int{}
 	bins := map[int64]map[string]int{}
 	byPhase := map[string][]time.Duration{}
 	busy := map[string][]int64{}
@@ -91,6 +92,16 @@ func phaseSummary(t *testing.T, senders []*loadSender, start time.Time, seconds 
 			switch point.Phase {
 			case "scan", "persist", "read", "pace", "poll":
 			case "post":
+				if point.After503 != "" {
+					if point.Outcome == "confirmed" {
+						if point.After503 != "created" && point.After503 != "replayed" {
+							t.Fatal("inconsistent receipt after 503")
+						}
+					} else if point.After503 != point.Outcome {
+						t.Fatal("inconsistent failure after 503")
+					}
+					after503[point.After503]++
+				}
 				switch point.Outcome {
 				case "confirmed", "unavailable", "overload", "unconfirmed", "other":
 					outcomes[point.Outcome]++
@@ -133,6 +144,7 @@ func phaseSummary(t *testing.T, senders []*loadSender, start time.Time, seconds 
 		res[phase] = map[string]any{"count": len(ds), "p99_ms": percentile(ds, .99), "max_ms": slices.Max(ds).Milliseconds(), "percent_5s": utilization}
 	}
 	res["post"].(map[string]any)["outcomes"] = outcomes
+	res["post"].(map[string]any)["after_503"] = after503
 	res["post"].(map[string]any)["outcomes_5s"] = bins
 	return res
 }
@@ -153,7 +165,7 @@ func TestSenderTimingsCrossWindowEdges(t *testing.T) {
 	for _, phase := range []string{"scan", "read", "persist", "poll", "pace"} {
 		check(t, enc.Encode(phaseSample{phase, 100, 10}))
 	}
-	check(t, enc.Encode(senderSample{phaseSample{"post", 6_000_000, 1_500_000}, "unconfirmed"}))
+	check(t, enc.Encode(senderSample{phaseSample{"post", 6_000_000, 1_500_000}, "unconfirmed", ""}))
 	s.timings.WriteString("{\"phase\":")
 	got := phaseSummary(t, []*loadSender{s}, time.Unix(0, 0), 10)
 	post := got["post"].(map[string]any)
@@ -380,9 +392,9 @@ func TestPostOutcomesIncludeDrain(t *testing.T) {
 	for _, phase := range []string{"scan", "read", "persist", "poll", "pace"} {
 		check(t, enc.Encode(phaseSample{phase, 100, 10}))
 	}
-	check(t, enc.Encode(senderSample{phaseSample{"post", 4_999_999, 10}, "confirmed"}))
-	check(t, enc.Encode(senderSample{phaseSample{"post", 5_000_000, 10}, "unavailable"}))
-	check(t, enc.Encode(senderSample{phaseSample{"post", 11_000_000, 10}, "unavailable"}))
+	check(t, enc.Encode(senderSample{phaseSample{"post", 4_999_999, 10}, "confirmed", ""}))
+	check(t, enc.Encode(senderSample{phaseSample{"post", 5_000_000, 10}, "unavailable", ""}))
+	check(t, enc.Encode(senderSample{phaseSample{"post", 11_000_000, 10}, "unavailable", ""}))
 	got := phaseSummary(t, []*loadSender{s}, time.Unix(0, 0), 10)
 	bins, ok := got["post"].(map[string]any)["outcomes_5s"].(map[int64]map[string]int)
 	if !ok || len(bins) != 3 || bins[0]["confirmed"] != 1 || bins[5]["unavailable"] != 1 || bins[10]["unavailable"] != 1 {
@@ -482,4 +494,38 @@ func checkpointTail(confirmed []time.Duration, clocks []deliveryClock) map[strin
 		result[name] = math.Round(float64(totals[k])/float64(len(tail))/1e4) / 100
 	}
 	return result
+}
+
+func TestAttemptsAfterUnavailable(t *testing.T) {
+	s := new(loadSender)
+	d := consumer{timings: json.NewEncoder(&s.timings)}
+	now := time.Now()
+	for _, phase := range []string{"scan", "read", "persist", "poll", "pace"} {
+		d.observe(phase, now)
+	}
+	row := entry{ID: uuid(4), Code: 503, Attempts: 1, Body: []byte("private body")}
+	for _, tc := range []attempt{
+		{code: 200}, {code: 201}, {code: 429, retry: true, err: errReply},
+		{code: 503, retry: true, err: errReply}, {retry: true, err: errReply}, {code: 200, err: errReply},
+	} {
+		d.recordPost(now, row, tc)
+	}
+	row.Code = 429
+	d.recordPost(now, row, attempt{code: 201})
+	if bytes.Contains(s.timings.Bytes(), []byte(row.ID)) || bytes.Contains(s.timings.Bytes(), row.Body) {
+		t.Fatal("evidence in timings")
+	}
+	post := phaseSummary(t, []*loadSender{s}, now, 1)["post"].(map[string]any)
+	seen := post["after_503"].(map[string]int)
+	if len(seen) != 6 {
+		t.Fatal(seen)
+	}
+	for _, result := range []string{"replayed", "created", "overload", "unavailable", "unconfirmed", "other"} {
+		if seen[result] != 1 {
+			t.Fatal(result, seen)
+		}
+	}
+	if post["outcomes"].(map[string]int)["confirmed"] != 3 {
+		t.Fatal("changed attempt totals")
+	}
 }
