@@ -4,6 +4,14 @@ A sender can retry through another gateway without changing its HTTPS origin or 
 
 The [local drill](load/README.md) cuts the connection to a running primary. All nodes share one host. Verify recovery on independent hosts and storage before deployment.
 
+## Deployment decision
+
+Choose a maximum confirmation delay, a recovery deadline and a peak arrival rate for the warehouse before testing. Measure from the scheduled scan through the saved receipt. Include work still in source files. A successful replay can recover every review after the deadline has passed.
+
+Rehearse a [primary replacement](#replace-a-failed-primary) on independent test hosts with the storage and fencing mechanism you intend to deploy. Keep synthetic arrivals running through the cut and verify that the fence blocks a restart of the old writer. Stop if it can accept writes, if a confirmed receipt is absent from the candidate or if the new pair disagrees. Restore a backup separately and reconcile the source files, review outcomes and receipts.
+
+Repeat under the busiest expected maintenance schedule. Require the agreed latency and recovery targets on each run. The [local results](load/results.md#wal-and-maintenance) cover one host and one SSD. They leave independent fencing, power loss and restore time unverified.
+
 ## Plan for a storage stall
 
 Give the sender journals, primary and synchronous standby independent durable storage. Separate directories on the same volume can still contend for writes. Check the physical storage behind virtual disks. Test write-cache behavior against [PostgreSQL's durability guidance](https://www.postgresql.org/docs/16/wal-reliability.html). Preserve fsync, full-page writes, data checksums and synchronous replay. A volatile volume is only suitable for a disposable diagnostic.

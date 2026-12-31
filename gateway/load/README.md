@@ -133,6 +133,8 @@ A streamed checkpoint can first reveal an enqueue after its receipt arrives. Com
 
 With `LOAD_TIMINGS=1`, `slowest_confirmations` tracks the 1% of reviews that took longest to confirm. The means cover the wait until the producer records its enqueue timestamp, the journal write and queue delay including retries, the last HTTP attempt and the wait for the observer. The producer timestamps each entry to the millisecond before syncing it.
 
+Use `arrivals_5s` to find when the slowest reviews were due. Each five-second group reports its own `confirmation_p99_ms`, the count over five seconds and the number in the slowest 1% of the entire run. The last group includes only reviews due in that interval, even if recovery takes longer. A review due before a replay pause can spend part of its wait inside the pause.
+
 The report splits the first interval into time before the driver attempts to feed the line (`before_pipe_mean_ms`), time writing it to the producer pipe (`pipe_write_mean_ms`) and time from that write to the journal timestamp (`after_pipe_mean_ms`). Two measurements explain the time before the pipe. `late_at_source_mean_ms` measures how late the driver was when it reached the line. `credit_wait_mean_ms` measures how long that line then waited for checkpoint progress. Both are already part of `before_pipe_mean_ms`, which also includes reading the line. Replay preserves the first successful handoff. If the producer timestamps a line before the driver sees the write return, the report caps the intervals at the journal timestamp and increments `pipe_overlaps`.
 
 With an eight-line limit, line nine needs a verified checkpoint through line one. If that checkpoint arrives four seconds after line nine falls due, the window blocks it for four seconds, even if the driver reaches it five seconds late. `window_blocked_mean_ms` measures this overlap across the same slowest reviews. Subtract it from `before_pipe_mean_ms` to see how long the driver took to begin writing once the line was eligible.
@@ -250,6 +252,8 @@ make gateway-load PROFILE=outage-cutover PYTHON=python3.12
 
 Both drills schedule 48 reviews per second for 45 seconds through two gateways. At 10 seconds the test isolates the running primary. At 16 seconds it requests a fence and checks every receipt the senders have confirmed against the designated standby. The `outage` drill waits until second 22 to request promotion. The `outage-cutover` drill requests it as soon as those checks pass. Both restart the gateways in sequence. In a deployment, the [operator](../recovery.md#replace-a-failed-primary) must verify the fence and the candidate before allowing writes.
 
+For `checkpoint-cutover`, the driver checks that every receipt on the fenced candidate appears in the final sender journals. The `resolved_503` report counts saved 503 replies (`attempts`) and the distinct deliveries they affected (`deliveries`). The final successful replies split those deliveries into `created` and `replayed`. Of the same deliveries, `on_candidate` counts receipts already present at the fence. A later 200 alone cannot establish when a receipt first existed.
+
 Read `confirmed_before_promotion` alongside `rows_before_promotion`. An interrupted reply can leave the standby with more rows than the senders have confirmed. A missing confirmed receipt fails the drill before replay can conceal the loss. At the end, the test compares the replicated tables and checks every sender queue.
 
 ## Read the timing report
@@ -326,6 +330,8 @@ LAB_STORAGE=split-all LAB_STORAGE_ROOT="$primary" \
 Use absolute paths. The lab rejects repeated filesystem IDs. Separate filesystems can still share a physical disk, cache and failure domain.
 
 With `LOAD_TIMINGS=1`, check `wal_sync_method` alongside the [storage results](results.md#disk-backed-volumes). The lab checks that all three nodes use the same method. To request write-through sync on a supporting system, set `LAB_WAL_SYNC=fsync_writethrough`. The run fails if PostgreSQL cannot apply it.
+
+To compare full-page image compression, repeat the same workload with `LAB_WAL_COMPRESSION=off` (the default) and `LAB_WAL_COMPRESSION=pglz`. The lab verifies `wal_compression` on all three nodes. In `storage_5s`, compare `bytes`, `wal_records`, `full_page_images` and `wal_buffers_full` over the same intervals. Sum `sync_us` and divide by the total `syncs` to get the mean sync time in microseconds. A change in log volume alone cannot establish a latency improvement.
 
 ### Source isolation and delivery capacity
 

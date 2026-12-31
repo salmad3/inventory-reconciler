@@ -15,6 +15,29 @@ In separate tests of the [shutdown audit](README.md#after-a-drain-timeout), a lo
 | SQLite | 270 | 292 | 5 | 1 | 86 |
 | PostgreSQL | 266 | 290 | 3 | 3 | 88 |
 
+## WAL and maintenance
+
+On a shared disk, test moving index maintenance away from peak writes before changing PostgreSQL settings. In the first four trials, 575 of the 576 reviews in the slowest 1% on the sudden route were due between seconds 165 and 185. An indexing job started at second 150. Standby replay paused for six seconds at second 180.
+
+Each trial repeated the [same workload](#sudden-isolation) with the competing writers using SQLite write-ahead logs. Each source allowed eight pending reviews and eight lines past its checkpoint. The collection wait stayed at 500 ms. PostgreSQL 18.7 used `fsync_writethrough`. The first four trials tested PostgreSQL compression in both orders. The last two moved the same indexing job to second 35, during arrivals and before the competing writers started. All six trials shared one SSD.
+
+| PostgreSQL compression | Index start | Planned p99 | Sudden p99 | Mean log sync | 503s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Off | 150 s | 15.65 s | 15.76 s | 78.30 ms | 9 |
+| PGLZ | 150 s | 15.38 s | 12.39 s | 71.36 ms | 5 |
+| PGLZ | 150 s | 12.15 s | 10.68 s | 65.68 ms | 8 |
+| Off | 150 s | 11.58 s | 12.11 s | 76.48 ms | 3 |
+| Off | 35 s | 9.62 s | 8.88 s | 41.71 ms | 4 |
+| Off | 35 s | 9.25 s | 9.20 s | 31.08 ms | 6 |
+
+The table measures confirmation from scheduled arrival. Mean log sync covers seconds 150–180 on the sudden route. With compression off, moving the job earlier coincided with a drop in the pooled mean from 77.33 to 35.91 ms. Only 14 of the 288 slowest reviews then [fell due](README.md#reading-the-checkpoint-report) between seconds 165 and 185. The trials ran sequentially, so changes in host load could also affect the comparison.
+
+Between seconds 115 and 220, the sudden route generated 121.23 MiB of WAL across the first two uncompressed trials and 117.39 MiB across the two compressed trials. No trial reported full WAL buffers in that interval. The [lab](README.md#separate-storage) leaves compression off by default.
+
+All 35 HTTP 503s occurred on the sudden route in the interval containing the disconnect at second 104. Eleven came during lookup, four before writing and 20 during commit. Thirteen next attempts returned 429 and seven had no HTTP status. The [final journal audit](README.md#read-the-timing-report) found 29 new receipts and six existing ones. Six of the affected receipts were already on the standby before promotion.
+
+All six trials caught up during arrivals and verified 259,200 receipts, including 172,800 replicated rows. The [deployment decision](../recovery.md#deployment-decision) still depends on independent storage, fencing and recovery tests.
+
 ## Sudden isolation
 
 For a planned cutover, [drain the senders](README.md#recovery-during-sustained-arrivals) before disconnecting the writer. Across four trials the planned handoffs returned no 503s. All 24 on the sudden route fell in the five-second interval containing the cut at second 104. The [gateway log](../README.md#commit-waiting-reviews-together) placed seven at lookup, six before the write, ten at commit and one at receipt verification.
