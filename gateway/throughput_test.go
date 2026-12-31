@@ -100,3 +100,52 @@ func TestCheckpointFlowSeparatesDriverWaitFromCreditAndObservation(t *testing.T)
 		}
 	}
 }
+
+// Cross-check the counters against individual lines with unrelated stalls.
+// A receipt can arrive long before a checkpoint advances past a gap.
+func TestCheckpointFlowConservesScheduledWork(t *testing.T) {
+	const rate = 17
+	rng := rand.New(rand.NewPCG(7, 19))
+	pause := func() time.Duration { return time.Duration(rng.IntN(120)) * 100 * time.Millisecond }
+	clocks := make([]deliveryClock, 501)
+	complete := make([]time.Duration, len(clocks))
+	for i := range clocks {
+		o := sourceOffer{behind: pause(), credit: pause()}
+		o.start = o.behind + o.credit + pause()
+		clocks[i] = deliveryClock{offer: o, reply: o.start + pause()}
+		complete[i] = clocks[i].reply + pause()
+	}
+	var n int
+	for k, w := range checkpointFlow(rate, clocks, complete) {
+		n += w.Confirmed
+		end := time.Duration(k+1) * 5 * time.Second
+		var want sourceWindow
+		for i, c := range clocks {
+			age := end - time.Duration(i)*time.Second/rate
+			switch {
+			case age <= 0 || age > complete[i]:
+				continue
+			case age <= c.offer.behind:
+				want.Unreached++
+			case age <= c.offer.behind+c.offer.credit:
+				want.Waiting++
+			case age <= c.offer.start:
+				want.Reading++
+			case age <= c.reply:
+				want.AwaitingReply++
+			default:
+				want.AwaitingCheckpoint++
+			}
+			if age <= c.offer.start {
+				want.OldestMS = max(want.OldestMS, age.Milliseconds())
+			}
+		}
+		w.Due, w.Offered, w.Replies, w.Confirmed = 0, 0, 0, 0
+		if w != want {
+			t.Fatalf("interval %d got %+v want %+v", k, w, want)
+		}
+	}
+	if n != len(complete) {
+		t.Fatal("lost confirmations during recovery", n)
+	}
+}
