@@ -183,3 +183,47 @@ func checkpointLimits(window, rate string, ahead int) (int, int, error) {
 	}
 	return n, hz, nil
 }
+
+// Credit for line n depends on the observed prefix through n-limit on
+// this source. The driver may still be handling a previous line when
+// credit arrives. Use the original schedule even after a producer restart.
+func (p *checkpointTrace) windowDelay(n int, offer sourceOffer) (time.Duration, error) {
+	if p.feed == nil || n < p.feed.limit {
+		return 0, nil
+	}
+	prev := n - p.feed.limit
+	blocked := max(0, p.complete[prev]-p.due(n).Sub(p.due(prev)))
+	if blocked > offer.behind+offer.credit {
+		return 0, errors.New("line granted before its required checkpoint")
+	}
+	return blocked, nil
+}
+
+func TestCheckpointEligibilityIncludesTimeBeforeReachingLine(t *testing.T) {
+	// At 3 lines/s for this source the first 8 arrivals span a fractional
+	// number of seconds. Use the actual schedule for each line.
+	p := checkpointTrace{started: time.Now(), peer: 7, rate: 48, feed: &feedWindow{limit: 8}, complete: make([]time.Duration, 10)}
+	due := p.due(8)
+	p.complete[0] = due.Sub(p.due(0)) + 10*time.Second
+	var offer sourceOffer
+	offer.record(due, due.Add(9*time.Second), due.Add(11*time.Second), due.Add(12*time.Second), due.Add(13*time.Second))
+	for _, tc := range []struct {
+		line int
+		want time.Duration
+	}{{7, 0}, {8, 10 * time.Second}, {9, 0}} {
+		blocked, err := p.windowDelay(tc.line, offer)
+		if err != nil || blocked != tc.want {
+			t.Fatal(tc, blocked, err)
+		}
+	}
+	// The read began after the checkpoint, but the grant allegedly came
+	// before it. A later handoff cannot make that observation consistent.
+	p.complete[0] += 1500 * time.Millisecond
+	if _, err := p.windowDelay(8, offer); err == nil {
+		t.Fatal("accepted credit before a verified checkpoint")
+	}
+	p.feed = nil
+	if delay, err := p.windowDelay(8, offer); delay != 0 || err != nil {
+		t.Fatal(delay, err)
+	}
+}

@@ -635,6 +635,9 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 				answers[i] = e.Receipt
 				accepted[i], complete[i] = src.accepted[n], src.complete[n]
 				clocks[i], err = src.offers[n].delivery(e, complete[i])
+				if err == nil {
+					clocks[i].offer.blocked, err = src.windowDelay(n, clocks[i].offer)
+				}
 				if err != nil && timingErr == nil {
 					timingErr = fmt.Errorf("source %d line %d: %w", src.peer, n+1, err)
 				}
