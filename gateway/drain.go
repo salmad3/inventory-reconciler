@@ -93,7 +93,14 @@ func (d *consumer) record(phase string, began time.Time, outcome string) {
 	_ = d.timings.Encode(senderSample{phaseSample{phase, now.UnixMicro(), now.Sub(began).Microseconds()}, outcome})
 }
 
+const defaultFlushAfter = 250 * time.Millisecond
+
+func validFlushAfter(t time.Duration) bool {
+	return t >= time.Millisecond && t <= time.Second
+}
+
 type consumer struct {
+	flushAfter    time.Duration
 	finishCurrent bool
 	timings       *json.Encoder
 	box           *outbox
@@ -183,6 +190,12 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 	if err != nil {
 		return p, errBox
 	}
+	// A threshold is checked before starting another request. Never delay
+	// the end of a batch waiting for work, or hold failures for coalescing.
+	threshold := d.flushAfter
+	if threshold == 0 {
+		threshold = defaultFlushAfter
+	}
 	var results []outcome
 	flush := func() error {
 		if len(results) == 0 {
@@ -235,7 +248,7 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 			}
 			// An overdue pacing deadline cannot offset time already spent
 			// waiting for replies. Release those slots before another POST.
-			if len(results) > 0 && time.Since(started)+max(0, time.Until(d.next)) >= 250*time.Millisecond {
+			if len(results) > 0 && time.Since(started)+max(0, time.Until(d.next)) >= threshold {
 				if err := flush(); err != nil {
 					return p, err
 				}
@@ -411,7 +424,7 @@ func runOutbox(ctx context.Context, args []string) error {
 	dir := fs.String("dir", "", "absolute private outbox path")
 	var identity, base, id, file, previous, addresses, source, separate string
 	var rate, startRate, limit, window, ahead int
-	var dwell, capacityWait time.Duration
+	var dwell, capacityWait, flushAfter time.Duration
 	var watch, grouped, timings, advance, finishCurrent bool
 	if op == "init" || op == "ingest" {
 		fs.Func("source-id", "stable UUID of the retained input stream", func(id string) error {
@@ -445,6 +458,7 @@ func runOutbox(ctx context.Context, args []string) error {
 			fs.IntVar(&startRate, "start-rate", 0, "initial attempts per second for adaptive pacing (zero for fixed)")
 			fs.IntVar(&rate, "rate", 20, "maximum attempts per second")
 			fs.BoolVar(&watch, "watch", false, "continue until stopped")
+			fs.DurationVar(&flushAfter, "flush-after", defaultFlushAfter, "save grouped replies before a further send would exceed this age (1ms to 1s)")
 			fs.BoolVar(&finishCurrent, "finish-current", false, "let the current attempt finish when stopping a watch")
 			fs.BoolVar(&advance, "advance", false, "advance the indexed source checkpoint with saved receipts")
 			fs.BoolVar(&timings, "timings", false, "emit private operation timings to stderr")
@@ -469,6 +483,9 @@ func runOutbox(ctx context.Context, args []string) error {
 	}
 	if fs.Parse(args[1:]) != nil || fs.NArg() != 0 {
 		return usage
+	}
+	if op == "drain" && !validFlushAfter(flushAfter) {
+		return errors.New("-flush-after must be between 1ms and 1s")
 	}
 	if finishCurrent && !watch {
 		return errors.New("-finish-current requires -watch")
@@ -497,6 +514,9 @@ func runOutbox(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
+		if !b.grouped && flushAfter != defaultFlushAfter {
+			return errors.New("-flush-after requires a grouped queue")
+		}
 		if b.active != route {
 			return errBound
 		}
@@ -514,7 +534,7 @@ func runOutbox(ctx context.Context, args []string) error {
 			return err
 		}
 		defer tr.CloseIdleConnections()
-		d := consumer{box: b, transport: tr, target: target, interval: pace.interval(), pace: pace, finishCurrent: finishCurrent}
+		d := consumer{box: b, transport: tr, target: target, interval: pace.interval(), pace: pace, finishCurrent: finishCurrent, flushAfter: flushAfter}
 		if timings {
 			d.timings = json.NewEncoder(os.Stderr)
 		}

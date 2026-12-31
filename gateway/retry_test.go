@@ -521,3 +521,80 @@ func TestWatchSeesRefillsBeforeSleeping(t *testing.T) {
 		}
 	})
 }
+
+func TestReceiptFlushUsesFirstReplyAndIncludesPacing(t *testing.T) {
+	for _, tc := range []struct {
+		threshold time.Duration
+		counts    []int
+	}{
+		{0, []int{5, 5, 3, 3, 1}},
+		{500 * time.Millisecond, []int{5, 5, 5, 5, 1}},
+		{time.Second, []int{5, 5, 5, 5, 5}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			box := groupedBox(t, "paced-receipts")
+			var rows []evidence
+			for i := 1; i <= 5; i++ {
+				rows = append(rows, evidence{uuid(i), []byte("data")})
+			}
+			_, err := box.enqueueGroup(rows)
+			check(t, err)
+			d := consumer{box: box, target: "https://receiver.invalid" + path, interval: 125 * time.Millisecond, flushAfter: tc.threshold}
+			start := time.Now()
+			var counts []int
+			d.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+				ids, err := box.pendingIDs()
+				check(t, err)
+				counts = append(counts, len(ids))
+				raw, err := json.Marshal(acknowledgment{req.Header.Get("Idempotency-Key"), fingerprint([]byte("data"))})
+				check(t, err)
+				return reply(201, string(raw)), nil
+			})
+			p, err := d.pass(t.Context(), true)
+			check(t, err)
+			pending, err := box.pendingIDs()
+			check(t, err)
+			if !slices.Equal(counts, tc.counts) || time.Since(start) != 500*time.Millisecond || p.Sent != 5 || len(pending) != 0 {
+				t.Fatal(tc, counts, p, pending)
+			}
+		})
+	}
+}
+
+func TestReceiptFlushKeepsUnverifiedWorkPending(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		box := groupedBox(t, "flush-error")
+		_, err := box.enqueueGroup([]evidence{{uuid(1), []byte("a")}, {uuid(2), []byte("b")}, {uuid(3), []byte("c")}})
+		check(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		d := consumer{box: box, target: "https://receiver.invalid" + path, flushAfter: time.Second}
+		d.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+			if req.Header.Get("Idempotency-Key") == uuid(1) {
+				raw, err := json.Marshal(acknowledgment{uuid(1), fingerprint([]byte("a"))})
+				check(t, err)
+				return reply(201, string(raw)), nil
+			}
+			cancel()
+			return reply(503, ""), nil
+		})
+		if _, err := d.pass(ctx, true); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		reopened, err := openBox(box.root)
+		check(t, err)
+		for i, want := range []int{1, 1, 0} {
+			row, err := reopened.get(uuid(i+1), false)
+			check(t, err)
+			if row.Attempts != want || (row.State == "confirmed") != (i == 0) || i == 1 && row.Next == 0 {
+				t.Fatal(i, row.Attempts, row.State)
+			}
+		}
+	})
+	for _, value := range []string{"0", "-1ms", "5us", "1001ms"} {
+		err := runOutbox(t.Context(), []string{"drain", "-watch", "-flush-after", value})
+		if err == nil || err.Error() != "-flush-after must be between 1ms and 1s" {
+			t.Fatal(value, err)
+		}
+	}
+}

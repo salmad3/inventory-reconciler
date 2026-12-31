@@ -403,6 +403,14 @@ func (d *service) measureCheckpoints(t *testing.T, p stage, ids []string, messag
 	if modeFlag != "" && modeFlag != "1" && modeFlag != "0" {
 		t.Fatal("expected LOAD_RECEIPT_CHECKPOINT=0 or 1")
 	}
+	flushAfter := defaultFlushAfter
+	if raw := os.Getenv("LOAD_FLUSH_AFTER"); raw != "" {
+		var err error
+		flushAfter, err = time.ParseDuration(raw)
+		if err != nil || !validFlushAfter(flushAfter) {
+			t.Fatal("expected LOAD_FLUSH_AFTER from 1ms to 1s")
+		}
+	}
 	sources := d.retainedSources(t, p, messages)
 	senders := make([]*loadSender, len(ids))
 	for i, dir := range ids {
@@ -428,7 +436,7 @@ func (d *service) measureCheckpoints(t *testing.T, p stage, ids []string, messag
 		if d.storage.volume == "isolated" && (box.volumes == nil || !box.storageCurrent()) {
 			t.Fatal("missing queue placement guard")
 		}
-		s := &loadSender{dir: dir, box: box, fold: src.fold, slow: true, plan: sourcePlan{Ceiling: hz}}
+		s := &loadSender{dir: dir, box: box, fold: src.fold, flushAfter: flushAfter, slow: true, plan: sourcePlan{Ceiling: hz}}
 		if d.lab != nil {
 			s.addresses = d.addr + "," + d.lab.other.addr
 			if i%2 == 1 {
@@ -601,7 +609,7 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 	progress := recoveryProgress(p, complete, resumed)
 	result := map[string]any{"profile": p.name, "journal": mode, "rate": p.rate, "seconds": p.seconds, "scheduled": count, "checks": checks,
 		"excluded_writer_roots": len(d.storage.exclusions),
-		"ingest_window":         sources[0].window, "sender_rate": senders[0].plan.Ceiling,
+		"ingest_window":         sources[0].window, "sender_rate": senders[0].plan.Ceiling, "flush_after": senders[0].flushAfter.String(),
 		"alternate_volume": d.storage.volume, "source_on_alternate_volume": os.Getenv("LAB_SOURCE_ROOT") != "",
 		"producer_restarts": restarts, "capacity_timeouts": timeouts, "resume_s": resumed, "caught_up_s": progress.caughtUp, "peak_prefix_lag": progress.peak,
 		"first_window_s": progress.firstWindow, "last_late_s": progress.lastLate,
