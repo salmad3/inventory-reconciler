@@ -223,6 +223,7 @@ class Lab:
     def __init__(self, root, partitions=False):
         self.partitions = partitions
         self.link = None
+        self.rejoin_incomplete = False
         self.controller = None
         self.checks = Counter()
         self.root = root
@@ -653,6 +654,10 @@ class Lab:
                 self.bin / "pg_checksums", "--check", "-D", data, deadline=deadline
             )
 
+    def stream_settings(self, name, upstream, port):
+        directory = self.root / name
+        return f"host={upstream} hostaddr=127.0.0.1 port={port} user={name} application_name={name} sslmode=verify-full sslcert={directory}/cert.pem sslkey={directory}/key.pem sslrootcert={directory}/ca.pem gssencmode=disable"
+
     def start(self, name, upstream=None, downstream=None):
         directory = self.root / name
         data = self.volume(name) / "db"
@@ -693,7 +698,8 @@ log_parameter_max_length_on_error = 0
         if self.wal_sync:
             opts += "wal_sync_method = fsync_writethrough\n"
         if upstream:
-            opts += f"primary_conninfo='host={upstream} hostaddr=127.0.0.1 port={self.public_port(upstream)} user={name} application_name={name} sslmode=verify-full sslcert={directory}/cert.pem sslkey={directory}/key.pem sslrootcert={directory}/ca.pem gssencmode=disable'\n"
+            stream = self.stream_settings(name, upstream, self.public_port(upstream))
+            opts += f"primary_conninfo='{stream}'\n"
         (data / "postgresql.auto.conf").write_text(opts)
         rules = "local all all peer\nlocal replication all peer\nhostssl reviews reviewer 127.0.0.1/32 cert\n"
         if downstream:
@@ -930,6 +936,89 @@ log_parameter_max_length_on_error = 0
             raise RuntimeError("unfenced promotion")
         self.checks["promotion_veto"] += 1
 
+    def switch_receiver(self, *, direct):
+        # Only the lab standby changes route. The gateway endpoints and
+        # the isolated relay remain untouched, including during cleanup.
+        from psycopg import sql
+
+        port = self.ports["alpha"] if direct else self.link.port
+        stream = self.stream_settings("bravo", "alpha", port)
+        self.sql(
+            "bravo",
+            sql.SQL("ALTER SYSTEM SET primary_conninfo TO {}").format(
+                sql.Literal(stream)
+            ),
+        )
+        if not self.sql("bravo", "SELECT pg_reload_conf()"):
+            raise RuntimeError("standby configuration reload failed")
+        self.wait_replication(
+            lambda: self.sql(
+                "bravo", "SELECT current_setting('primary_conninfo') = %s", (stream,)
+            )
+        )
+
+    def replay_gap(self):
+        gap = self.sql(
+            "bravo",
+            """SELECT (pg_last_wal_receive_lsn() - pg_last_wal_replay_lsn())::bigint
+            FROM pg_control_system() WHERE system_identifier::text=%s
+              AND current_setting('cluster_name')='bravo' AND pg_is_in_recovery()
+              AND pg_get_wal_replay_pause_state()='not paused'""",
+            (self.system_id,),
+        )
+        if gap is None or gap < 0:
+            raise RuntimeError("cannot establish standby position")
+        return gap
+
+    def rejoin(self):
+        # An abrupt partition can strand part of a WAL record. Only a
+        # reachable, still trusted writer can complete it before fencing.
+        if (
+            not self.partitions
+            or self.fenced is not None
+            or self.primary != "alpha"
+            or self.checks["isolated_live_writer"] != 1
+            or self.checks["wal_drained"]
+            or self.checks["rejoin_checks"]
+        ):
+            raise RuntimeError("expected an isolated live writer")
+        self.link.verify_isolation()
+        self.verify_wal()
+        self.rejoin_incomplete = True
+        self.checks["rejoin_checks"] += 1
+        gap = self.replay_gap()
+        self.checks["rejoin_bytes"] = gap
+        if not gap:
+            self.rejoin_incomplete = False
+            return
+
+        def isolated_primary():
+            self.link.verify_isolation()
+            if Target.capture(self) != self.target or not self.sql(
+                "alpha",
+                """SELECT system_identifier::text=%s
+                AND current_setting('cluster_name')='alpha' AND NOT pg_is_in_recovery()
+                AND NOT EXISTS (SELECT FROM pg_stat_activity WHERE usename='reviewer')
+                FROM pg_control_system()""",
+                (self.system_id,),
+            ):
+                raise RuntimeError("cannot verify isolated primary")
+
+        isolated_primary()
+        try:
+            self.switch_receiver(direct=True)
+            self.wait_link("alpha", "bravo", True)
+            isolated_primary()
+            self.converge()
+            isolated_primary()
+        finally:
+            self.switch_receiver(direct=False)
+        self.wait_replication(lambda: self.replication_port() is None)
+        self.wait_candidate()
+        self.link.verify_isolation()
+        self.checks["wal_rejoined"] += 1
+        self.rejoin_incomplete = False
+
     def fence(self):
         if self.primary != "alpha" or "alpha" not in self.active:
             raise RuntimeError("expected the initial writer")
@@ -1006,6 +1095,8 @@ log_parameter_max_length_on_error = 0
             or self.fenced is None
         ):
             raise RuntimeError("fence the writer first")
+        if self.rejoin_incomplete:
+            raise RuntimeError("incomplete replication recovery")
         self.verify_wal()
         self.wait_candidate()
         if self.partitions:
@@ -1109,6 +1200,7 @@ def main():
                 ack_cut=lambda: lab.cut("ack"),
                 heal=lab.heal,
                 isolate=lab.isolate,
+                rejoin=lab.rejoin,
                 handoff=lambda: lab.isolate(drain=True),
             )
         for line in sys.stdin:

@@ -524,6 +524,85 @@ class Streaming(TestCase):
             self.assertTrue(lab.sql("bravo", "SELECT pg_is_in_recovery()"))
             lab.fenced.verify()
 
+    def test_replication_rejoin_requires_isolated_live_writer(self):
+        with temporary_cluster(partitions=True) as lab:
+            with self.assertRaisesRegex(RuntimeError, "isolated"):
+                lab.rejoin()
+            lab.converge()
+            lab.isolate()
+            with patch.object(lab, "switch_receiver") as switch:
+                lab.rejoin()
+                switch.assert_not_called()
+            self.assertEqual(lab.checks["rejoin_bytes"], 0)
+            lab.fence()
+            with self.assertRaisesRegex(RuntimeError, "isolated"):
+                lab.rejoin()
+            lab.fenced.verify()
+
+    def test_replication_rejoin_keeps_clients_out_until_fencing(self):
+        with temporary_cluster(partitions=True) as lab:
+            root, body, _, config, _ = self.reviewer(lab)
+
+            def send():
+                return handle(root, io.BytesIO(f"{PIN} {MESSAGE}\n".encode() + body))
+
+            saved = send()
+            self.assertEqual(saved["status"], 201)
+            lab.converge()
+            lab.link.pause(lab.replication_port(), "wal", after=256 << 10)
+            lab.sql(
+                "alpha",
+                "SELECT pg_logical_emit_message(true,'test',repeat('x',2097152))",
+            )
+            self.assertTrue(lab.link.held.wait(5))
+            wait_for(
+                lambda: lab.sql(
+                    "bravo", "SELECT pg_last_wal_receive_lsn()>pg_last_wal_replay_lsn()"
+                )
+            )
+            lab.isolate()
+            converge = lab.converge
+
+            def verify_block():
+                lab.link.verify_isolation()
+                self.assertEqual(send(), {"status": 503})
+                converge()
+
+            with patch.object(lab, "converge", verify_block):
+                lab.rejoin()
+            self.assertGreater(lab.checks["rejoin_bytes"], 0)
+            self.assertEqual(lab.checks["wal_rejoined"], 1)
+            self.assertEqual(lab.checks["wal_drained"], 0)
+            self.assertIsNone(lab.replication_port())
+            lab.link.verify_isolation()
+            with self.assertRaisesRegex(RuntimeError, "fence the writer"):
+                lab.promote()
+            lab.fence()
+            lab.promote()
+            provision(config, lab.config())
+            self.assertEqual(send(), saved | {"status": 200})
+            self.assertEqual(lab.compare(), 1)
+
+    def test_failed_rejoin_cannot_authorize_promotion(self):
+        with temporary_cluster(partitions=True) as lab:
+            lab.converge()
+            lab.isolate()
+            # Force the recovery path even when the link broke cleanly.
+            with (
+                patch.object(lab, "replay_gap", return_value=32),
+                patch.object(lab, "converge", side_effect=TimeoutError("marker")),
+                self.assertRaisesRegex(TimeoutError, "marker"),
+            ):
+                lab.rejoin()
+            lab.link.verify_isolation()
+            lab.fence()
+            with self.assertRaisesRegex(
+                RuntimeError, "incomplete replication recovery"
+            ):
+                lab.promote()
+            self.assertTrue(lab.sql("bravo", "SELECT pg_is_in_recovery()"))
+            lab.fenced.verify()
+
     def test_late_link_confirmation_misses_the_deadline(self):
         with (
             patch("tests.cluster.time.monotonic", side_effect=[0, 16]),
