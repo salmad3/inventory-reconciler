@@ -752,6 +752,20 @@ def main():
                 result = _startup_check(args.directory, run_admin)
             else:
                 result = run_admin()
+        except StoreFault as error:
+            if args.action == "check" and error.cause in (
+                "database_connection",
+                "database_starting",
+                "database_shutdown",
+                "database_error",
+                "statement_cancelled",
+                "lock_timeout",
+                "connection_limit",
+                "primary_guard",
+                "standby_guard",
+            ):
+                print(error.cause, file=sys.stderr)
+            return 1
         except (Invalid, Unavailable, OSError, sqlite3.Error):
             return 1
         if args.action == "check":

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 )
@@ -35,19 +36,39 @@ func (w worker) command(ctx context.Context, action string) *exec.Cmd {
 }
 
 func (w worker) ready(ctx context.Context) bool {
+	return w.readiness(ctx) == ""
+}
+
+func preflightCause(raw []byte) string {
+	return knownCause(strings.TrimSuffix(string(raw), "\n"))
+}
+
+func (w worker) readiness(ctx context.Context) string {
 	if !w.volumes.current() {
-		return false
+		return "storage_placement"
 	}
-	check, stop := context.WithTimeout(ctx, 9*time.Second)
+	check, stop := context.WithTimeout(ctx, workerBudget)
 	defer stop()
 	raw, err := w.command(check, "check").Output()
+	if check.Err() != nil {
+		return "worker_timeout"
+	}
+	if err != nil {
+		if exit, ok := err.(*exec.ExitError); ok {
+			return preflightCause(exit.Stderr)
+		}
+		return "worker_start"
+	}
 	var r struct {
 		Status, Protocol int
 		GroupSize        int  `json:"group_size"`
 		PersistJournal   bool `json:"persist_journal"`
 	}
-	return err == nil && json.Unmarshal(raw, &r) == nil && r.Status == 200 && r.Protocol == 2 &&
-		r.PersistJournal == w.persistJournal && (!w.groups || r.GroupSize == maxWorkers)
+	if json.Unmarshal(raw, &r) != nil || r.Status != 200 || r.Protocol != 2 ||
+		r.PersistJournal != w.persistJournal || (w.groups && r.GroupSize != maxWorkers) {
+		return "worker_protocol"
+	}
+	return ""
 }
 
 // The same read-only check used at startup verifies the index and both

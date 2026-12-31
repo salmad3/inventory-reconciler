@@ -6,7 +6,7 @@ import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -20,6 +20,7 @@ from inventory_core.receiver import (
     _startup_check,
     admin,
     handle,
+    main,
     receive,
     stream_reviews,
     worker,
@@ -39,6 +40,24 @@ def provision(path, obj):
 
 
 class StartupChecks(TestCase):
+    def test_check_restricts_its_diagnostics_to_known_categories(self):
+        for cause, expected in (
+            ("database_connection", "database_connection\n"),
+            ("standby_guard", "standby_guard\n"),
+            ("private\nprimary_guard", ""),
+        ):
+            with (
+                self.subTest(cause=cause),
+                patch.object(sys, "argv", ["receiver", "check", "."]),
+                patch(
+                    "inventory_core.receiver._startup_check",
+                    side_effect=StoreFault(cause),
+                ),
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(main(), 1)
+                self.assertEqual(err.getvalue(), expected)
+
     def test_transient_probe_retries_once_on_the_same_pair(self):
         cfg = {"primary": "first"}
         for cause in ("database_connection", "database_starting"):

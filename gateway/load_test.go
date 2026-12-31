@@ -118,6 +118,19 @@ func commitGroups(raw string) (bool, error) {
 
 func (d *service) start(t *testing.T) {
 	t.Helper()
+	d.startAttempt(t, true)
+}
+
+func retryStart(stage string) bool {
+	switch stage {
+	case "preflight database_connection", "preflight database_starting", "preflight statement_cancelled", "preflight lock_timeout":
+		return true
+	}
+	return false
+}
+
+func (d *service) startAttempt(t *testing.T, first bool) {
+	t.Helper()
 	s := d.site
 	cmd := exec.CommandContext(t.Context(), d.binary, "serve", "-identity", s.serverDir,
 		"-listen", d.addr, "-state", s.state, "-python", s.g.backend.python)
@@ -187,7 +200,16 @@ func (d *service) start(t *testing.T) {
 		select {
 		case <-done:
 			d.cmd = nil
-			t.Fatalf("gateway exited before readiness after %v (stage %s): %v", elapsed, startupStage(d.responses.raw.String()), d.exitErr)
+			stage := startupStage(d.responses.raw.String())
+			failure := fmt.Errorf("gateway exited before readiness after %v (stage %s): %w", elapsed, stage, d.exitErr)
+			if first && retryStart(stage) && t.Context().Err() == nil {
+				// One fresh process may finish the receipt audit. The trial still fails.
+				t.Log(failure)
+				t.Cleanup(func() { t.Error(failure) })
+				d.startAttempt(t, false)
+				return
+			}
+			t.Fatal(failure)
 		default:
 			t.Fatalf("gateway not ready after %v: %v", elapsed, err)
 		}
@@ -202,7 +224,11 @@ func (d *service) start(t *testing.T) {
 // Never include process output in a test failure.
 func startupStage(raw string) string {
 	trimmed := strings.TrimSuffix(raw, "\n")
-	switch trimmed[strings.LastIndexByte(trimmed, '\n')+1:] {
+	line := trimmed[strings.LastIndexByte(trimmed, '\n')+1:]
+	if cause, ok := strings.CutPrefix(line, "receiver preflight failed: "); ok {
+		return "preflight " + preflightCause([]byte(cause))
+	}
+	switch line {
 	case "receiver preflight failed":
 		return "preflight"
 	case "receiver warmup failed":
