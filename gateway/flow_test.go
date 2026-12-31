@@ -283,6 +283,33 @@ func TestProducerWindowNoticesAnEarlierCommit(t *testing.T) {
 	})
 }
 
+func TestProducerWindowNoticesReceiptBeforePause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q, err := groupedBox(t, "release").producerWindow(1)
+		check(t, err)
+		row, err := q.enqueue(uuid(1), []byte("busy"))
+		check(t, err)
+		w := q.capacityWait(time.Second)
+		w.step = 200 * time.Millisecond
+		then := time.Unix(1600000000, 0)
+		check(t, os.Chtimes(w.journal, then, then))
+		start := time.Now()
+		rows := []evidence{{ID: uuid(2), Body: []byte("next")}}
+		count, err := w.run(t.Context(), func() error {
+			_, err := q.storeSourceRows(rows, true, sourcePrefix{}, nil, w)
+			if err == errFull {
+				// The consumer wins the lock between refusal and sleep.
+				check(t, q.finish(row, attempt{code: 201, ack: acknowledgment{row.ID, row.Digest}}))
+			}
+			return err
+		})
+		check(t, err)
+		if count != 1 || time.Since(start) > 2*capacityStep {
+			t.Fatal(count, time.Since(start))
+		}
+	})
+}
+
 func TestProducerWindowHintsCannotGrantCredit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		q, err := groupedBox(t, "credit").producerWindow(1)

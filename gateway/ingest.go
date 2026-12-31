@@ -150,6 +150,7 @@ type capacityWaiter struct {
 	end                       time.Time
 	step                      time.Duration
 	journal                   string
+	observed                  time.Time
 	refill                    time.Time
 }
 
@@ -193,9 +194,13 @@ func (w *capacityWaiter) pause(ctx context.Context, resume time.Time) error {
 	if w.journal == "" || !resume.Before(w.end) || time.Until(resume) < 100*time.Millisecond {
 		return waitUntil(ctx, resume)
 	}
-	before, err := os.Lstat(w.journal)
-	if err != nil || !before.Mode().IsRegular() {
-		return waitUntil(ctx, resume)
+	before := w.observed
+	if before.IsZero() {
+		info, err := os.Lstat(w.journal)
+		if err != nil || !info.Mode().IsRegular() {
+			return waitUntil(ctx, resume)
+		}
+		before = info.ModTime()
 	}
 	for {
 		next := time.Now().Add(capacityStep + rand.N(capacityStep))
@@ -206,10 +211,10 @@ func (w *capacityWaiter) pause(ctx context.Context, resume time.Time) error {
 			return err
 		}
 		info, err := os.Lstat(w.journal)
-		if err != nil {
+		if err != nil || !info.Mode().IsRegular() {
 			return waitUntil(ctx, resume)
 		}
-		if !info.ModTime().Equal(before.ModTime()) {
+		if !info.ModTime().Equal(before) {
 			return nil
 		}
 	}
@@ -227,6 +232,7 @@ func (w *capacityWaiter) run(ctx context.Context, write func() error) (int, erro
 		if n > 0 && !time.Now().Before(w.end) {
 			return n, refusal
 		}
+		w.observed = time.Time{}
 		refusal = write()
 		if refusal != errFull && refusal != errCheckpointLimit {
 			return n, refusal

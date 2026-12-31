@@ -127,6 +127,7 @@ var errReplayOnly = errors.New("journal already contains this prefix")
 type journal struct {
 	box                             *outbox
 	pending, confirmed, meta, lines *bolt.Bucket
+	modified                        time.Time
 }
 
 // Producers and the consumer share a short local lock. Open one handle per
@@ -173,7 +174,10 @@ func (b *outbox) groupTx(write bool, fn func(journal) error) error {
 	}
 	err = run(func(tx *bolt.Tx) error {
 		meta := tx.Bucket([]byte("route"))
-		j := journal{b, tx.Bucket([]byte("pending")), tx.Bucket([]byte("confirmed")), meta, nil}
+		j := journal{
+			box: b, pending: tx.Bucket([]byte("pending")), confirmed: tx.Bucket([]byte("confirmed")),
+			meta: meta, modified: info.ModTime(),
+		}
 		if j.pending == nil || j.confirmed == nil || meta == nil {
 			return errBox
 		}
@@ -278,9 +282,13 @@ func (b *outbox) storeSourceRows(rows []evidence, prefix bool, before sourcePref
 	}
 	entries := make([]entry, 0, len(rows))
 	err := b.groupTx(true, func(j journal) error {
-		if wait != nil && b.ingestTimings != nil {
-			wait.opened = time.Now()
-			defer func() { wait.prepared = time.Now() }()
+		if wait != nil {
+			// A receipt can land as soon as this transaction releases the lock.
+			wait.observed = j.modified
+			if b.ingestTimings != nil {
+				wait.opened = time.Now()
+				defer func() { wait.prepared = time.Now() }()
+			}
 		}
 		mark, err := j.prefix()
 		if err != nil {
