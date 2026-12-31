@@ -169,11 +169,15 @@ func (d *consumer) routeDelay(r attempt) time.Duration {
 // reply. Keep only keys, never bodies. Read the saved attempt and deadline
 // again before retrying. One-shot drains never revisit an ID.
 type refusedBatch struct {
-	ids    []string
-	oldest int64
+	ids      []string
+	oldest   int64
+	earliest int64
 }
 
 func (r *refusedBatch) remember(e entry) {
+	if len(r.ids) == 0 || e.Next < r.earliest {
+		r.earliest = e.Next
+	}
 	r.ids = append(r.ids, e.ID)
 	if r.oldest == 0 || e.Created < r.oldest {
 		r.oldest = e.Created
@@ -299,8 +303,15 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 				p.Held++
 				continue
 			}
+			canRevisit := watch && d.box.grouped && !retrying && len(refused.ids) < groupSize*2
 			if d.transport == nil || time.Now().UnixMilli() < e.Next {
-				p.pending(e)
+				// A restart can land just before a saved retry becomes due.
+				// Keep sending eligible lines while the deadline runs down.
+				if d.transport != nil && d.box.receiptCheckpoint && canRevisit {
+					refused.remember(e)
+				} else {
+					p.pending(e)
+				}
 				continue
 			}
 			// An overdue pacing deadline cannot offset time already spent
@@ -365,7 +376,7 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 			case r.err == nil:
 				p.Sent++
 			case r.retry:
-				if watch && d.box.grouped && !retrying && len(refused.ids) < groupSize*2 {
+				if canRevisit {
 					refused.remember(e)
 				} else {
 					p.pending(e)
@@ -382,7 +393,7 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 			// after a verified reply, subject to its saved retry deadline.
 			// A watch without checkpoints still waits for multiple refusals.
 			revisit := len(refused.ids) > 1 || (d.box.receiptCheckpoint && len(refused.ids) == 1)
-			if healthy && revisit && index+1 < len(rows) {
+			if healthy && revisit && index+1 < len(rows) && time.Now().UnixMilli() >= refused.earliest {
 				current.ids = snapshot[index+1:]
 				current.prefix = append(rows[index+1:], current.prefix...)
 				break
@@ -391,7 +402,7 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 		if err := flush(); err != nil {
 			return p, err
 		}
-		if healthy && len(refused.ids) > 0 {
+		if healthy && len(refused.ids) > 0 && time.Now().UnixMilli() >= refused.earliest {
 			recovery = pendingView{ids: refused.ids}
 			refused = refusedBatch{}
 		}

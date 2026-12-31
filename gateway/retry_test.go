@@ -675,3 +675,40 @@ func TestCheckpointWatchSkipsANotYetDueGap(t *testing.T) {
 		expectCursor(t, b, data, 4)
 	})
 }
+
+func TestCheckpointWatchReopensWhenAGapBecomesDue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		box := sourceBox(t, 4)
+		input := sourceLines(t, 4, 3, 2, 1)
+		check(t, feed(t, box, input, io.Discard))
+		before, err := box.get(uuid(4), false)
+		check(t, err)
+		check(t, box.finish(before, attempt{code: 503, err: errReply, retry: true, wait: time.Second}))
+		saved, err := box.get(uuid(4), false)
+		check(t, err)
+		b, err := openBox(box.root)
+		check(t, err)
+		check(t, b.enableReceiptCheckpoint())
+		d := consumer{box: b, target: "https://receiver.invalid" + path}
+		var ids []string
+		d.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+			id := req.Header.Get("Idempotency-Key")
+			if id == uuid(4) && time.Now().UnixMilli() < saved.Next {
+				t.Fatal("retried before the saved deadline")
+			}
+			ids = append(ids, id)
+			if len(ids) == 2 {
+				time.Sleep(time.Until(time.UnixMilli(saved.Next)))
+			}
+			raw, err := json.Marshal(acknowledgment{id, fingerprint([]byte(id))})
+			check(t, err)
+			return reply(200, string(raw)), nil
+		})
+		p, err := d.pass(t.Context(), true)
+		check(t, err)
+		if p.Pending != 0 || p.Sent != 4 || !slices.Equal(ids, []string{uuid(3), uuid(2), uuid(4), uuid(1)}) {
+			t.Fatal(p, ids)
+		}
+		expectCursor(t, b, input, 4)
+	})
+}
