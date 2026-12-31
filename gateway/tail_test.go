@@ -398,7 +398,7 @@ func TestCheckpointTailKeepsConfirmationCohort(t *testing.T) {
 	observed[5] = deliveryClock{6 * time.Second, 8 * time.Second, 250 * time.Millisecond, true, sourceOffer{start: time.Second, end: 2 * time.Second}}
 	observed[6] = deliveryClock{time.Second, 9 * time.Second, time.Second, false, sourceOffer{}}
 	got := checkpointTail(confirmed, observed)
-	want := map[string]float64{"count": 1, "retried": 1, "before_journal_mean_ms": 6000, "before_pipe_mean_ms": 1000, "pipe_write_mean_ms": 1000, "after_pipe_mean_ms": 4000, "pipe_overlaps": 0, "queue_mean_ms": 1750, "last_post_mean_ms": 250, "observation_mean_ms": 2000}
+	want := map[string]float64{"count": 1, "retried": 1, "late_at_source_mean_ms": 0, "credit_wait_mean_ms": 0, "before_journal_mean_ms": 6000, "before_pipe_mean_ms": 1000, "pipe_write_mean_ms": 1000, "after_pipe_mean_ms": 4000, "pipe_overlaps": 0, "queue_mean_ms": 1750, "last_post_mean_ms": 250, "observation_mean_ms": 2000}
 	if len(got) != len(want) {
 		t.Fatal(got)
 	}
@@ -411,13 +411,14 @@ func TestCheckpointTailKeepsConfirmationCohort(t *testing.T) {
 
 // Replaying a retained file must not erase the original producer stall.
 type sourceOffer struct {
-	start, end time.Duration
-	wall       time.Time
+	start, end     time.Duration
+	behind, credit time.Duration
+	wall           time.Time
 }
 
-func (o *sourceOffer) record(due, began, finished time.Time) {
+func (o *sourceOffer) record(due, reached, granted, began, finished time.Time) {
 	if o.wall.IsZero() {
-		*o = sourceOffer{began.Sub(due), finished.Sub(due), began.Round(0)}
+		*o = sourceOffer{start: began.Sub(due), end: finished.Sub(due), wall: began.Round(0), behind: reached.Sub(due), credit: granted.Sub(reached)}
 	}
 }
 
@@ -425,7 +426,7 @@ func (o *sourceOffer) record(due, began, finished time.Time) {
 // subprocess stores wall timestamps. Join them at the first successful
 // write, before which the producer cannot have seen this line.
 func (o sourceOffer) delivery(e entry, observed time.Duration) (deliveryClock, error) {
-	if o.wall.IsZero() || o.start < 0 || o.end < o.start {
+	if o.wall.IsZero() || o.behind < 0 || o.credit < 0 || o.start < o.behind+o.credit || o.end < o.start {
 		return deliveryClock{}, fmt.Errorf("invalid producer handoff: start=%s end=%s", o.start, o.end)
 	}
 	created := time.UnixMilli(e.Created).Sub(o.wall)
@@ -452,7 +453,7 @@ type deliveryClock struct {
 
 func checkpointTail(confirmed []time.Duration, clocks []deliveryClock) map[string]float64 {
 	tail := slowest(confirmed)
-	var totals [7]time.Duration
+	var totals [9]time.Duration
 	var overlap int
 	var retries int
 	for _, i := range tail {
@@ -470,12 +471,14 @@ func checkpointTail(confirmed []time.Duration, clocks []deliveryClock) map[strin
 		totals[4] += start
 		totals[5] += end - start
 		totals[6] += c.created - end
+		totals[7] += c.offer.behind
+		totals[8] += c.offer.credit
 		if c.retried {
 			retries++
 		}
 	}
 	result := map[string]float64{"count": float64(len(tail)), "retried": float64(retries), "pipe_overlaps": float64(overlap)}
-	for k, name := range []string{"before_journal_mean_ms", "queue_mean_ms", "last_post_mean_ms", "observation_mean_ms", "before_pipe_mean_ms", "pipe_write_mean_ms", "after_pipe_mean_ms"} {
+	for k, name := range []string{"before_journal_mean_ms", "queue_mean_ms", "last_post_mean_ms", "observation_mean_ms", "before_pipe_mean_ms", "pipe_write_mean_ms", "after_pipe_mean_ms", "late_at_source_mean_ms", "credit_wait_mean_ms"} {
 		result[name] = math.Round(float64(totals[k])/float64(len(tail))/1e4) / 100
 	}
 	return result

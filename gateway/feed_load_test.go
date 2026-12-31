@@ -132,3 +132,54 @@ func TestFeedWindowUsesAbsolutePosition(t *testing.T) {
 	check(t, err)
 	check(t, unbounded.wait(t.Context(), 1000))
 }
+
+func TestCheckpointProducerLimits(t *testing.T) {
+	for _, tc := range []struct {
+		window, rate                string
+		ahead, wantWindow, wantRate int
+	}{
+		{"", "", 0, 4, 40}, {"8", "8", 12, 8, 8}, {"4", "1", 4, 4, 1}, {"1", "40", 0, 1, 40},
+		{"8", "", 4, 0, 0}, {"0", "", 12, 0, 0}, {"9", "", 12, 0, 0}, {"bad", "", 12, 0, 0},
+		{"", "0", 0, 0, 0}, {"", "41", 0, 0, 0}, {"", "bad", 0, 0, 0},
+	} {
+		window, rate, err := checkpointLimits(tc.window, tc.rate, tc.ahead)
+		if (err != nil) != (tc.wantWindow == 0) || err == nil && (window != tc.wantWindow || rate != tc.wantRate) {
+			t.Fatal(tc, window, rate, err)
+		}
+	}
+}
+
+func TestProducerDelayPreservesPriorWork(t *testing.T) {
+	start := time.Now()
+	var o sourceOffer
+	o.record(start, start.Add(7*time.Second), start.Add(8*time.Second), start.Add(9*time.Second), start.Add(10*time.Second))
+	o.record(start, start.Add(12*time.Second), start.Add(13*time.Second), start.Add(14*time.Second), start.Add(15*time.Second))
+	if o.start != 9*time.Second || o.behind != 7*time.Second || o.end != 10*time.Second {
+		t.Fatal(o)
+	}
+	clock, err := o.delivery(entry{FinalAttemptUS: 1000, Created: start.Add(11 * time.Second).UnixMilli(), ReceivedAt: start.Add(13 * time.Second).UnixMicro()}, 14*time.Second)
+	if err != nil || clock.offer.behind != 7*time.Second || clock.offer.credit != time.Second {
+		t.Fatal(err, clock)
+	}
+	if o.behind > o.start {
+		t.Fatal("overlapping waits")
+	}
+}
+
+func checkpointLimits(window, rate string, ahead int) (int, int, error) {
+	if window == "" {
+		window = "4"
+	}
+	if rate == "" {
+		rate = "40"
+	}
+	n, err := strconv.Atoi(window)
+	if err != nil || n < 1 || n > groupSize || ahead > 0 && n > ahead {
+		return 0, 0, errors.New("LOAD_INGEST_WINDOW must be 1 to 8 and within LOAD_MAX_AHEAD")
+	}
+	hz, err := strconv.Atoi(rate)
+	if err != nil || hz < 1 || hz > 40 {
+		return 0, 0, errors.New("LOAD_SENDER_RATE must be 1 to 40")
+	}
+	return n, hz, nil
+}

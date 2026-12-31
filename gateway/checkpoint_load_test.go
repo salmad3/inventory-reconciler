@@ -75,6 +75,7 @@ func checkpointProfile(name string) bool {
 type checkpointTrace struct {
 	source, queue, path, binary string
 	peer, rate, rows            int
+	window                      int
 	started                     time.Time
 	accepted, complete          []time.Duration
 	last                        sourceStatus
@@ -190,7 +191,7 @@ func (p *checkpointTrace) send(ctx context.Context) error {
 	}
 	defer f.Close()
 	in := bufio.NewReaderSize(f, 2*maxBody)
-	cmd := p.command(ctx, "ingest", "-source-id", p.source, "-window", "4", "-wait", "500ms", "-capacity-wait", "45s")
+	cmd := p.command(ctx, "ingest", "-source-id", p.source, "-window", strconv.Itoa(p.window), "-wait", "500ms", "-capacity-wait", "45s")
 	if p.feed != nil {
 		cmd.Args = append(cmd.Args, "-max-ahead", strconv.Itoa(p.feed.limit))
 	}
@@ -206,9 +207,11 @@ func (p *checkpointTrace) send(ctx context.Context) error {
 		if err = waitUntil(ctx, due); err != nil {
 			break
 		}
+		reached := time.Now()
 		if err = p.feed.wait(ctx, i+1); err != nil {
 			break
 		}
+		granted := time.Now()
 		var line []byte
 		if line, err = in.ReadSlice('\n'); err != nil {
 			break
@@ -217,7 +220,7 @@ func (p *checkpointTrace) send(ctx context.Context) error {
 		if _, err = pipe.Write(line); err != nil {
 			break
 		}
-		p.offers[i].record(due, began, time.Now())
+		p.offers[i].record(due, reached, granted, began, time.Now())
 	}
 	pipe.Close()
 	if exit := cmd.Wait(); exit != nil {
@@ -269,7 +272,7 @@ func (d *service) retainedSources(t *testing.T, p stage, messages io.Reader) []*
 		check(t, err)
 		t.Cleanup(func() { _ = file.Close() })
 		files[i] = file
-		sources[i] = &checkpointTrace{peer: i, rate: p.rate, source: uuid(5000 + i), path: file.Name(), queue: filepath.Join(d.storage.senders, fmt.Sprintf("queue-%d", i)), binary: d.binary}
+		sources[i] = &checkpointTrace{peer: i, window: 4, rate: p.rate, source: uuid(5000 + i), path: file.Name(), queue: filepath.Join(d.storage.senders, fmt.Sprintf("queue-%d", i)), binary: d.binary}
 	}
 	reader := bufio.NewReaderSize(messages, maxBody+1)
 	for i := range p.rate * p.seconds {
@@ -408,6 +411,13 @@ func (d *service) measureCheckpoints(t *testing.T, p stage, ids []string, messag
 		window, err := newFeedWindow(os.Getenv("LOAD_MAX_AHEAD"))
 		check(t, err)
 		src.feed = window
+		ahead := 0
+		if window != nil {
+			ahead = window.limit
+		}
+		n, hz, err := checkpointLimits(os.Getenv("LOAD_INGEST_WINDOW"), os.Getenv("LOAD_SENDER_RATE"), ahead)
+		check(t, err)
+		src.window = n
 		init := src.command(t.Context(), "init", "-source-id", src.source, "-grouped", "-identity", dir, "-to", "https://"+d.addr)
 		if d.storage.volume == "isolated" {
 			init.Args = append(init.Args, "-separate-from", d.storage.source)
@@ -418,7 +428,7 @@ func (d *service) measureCheckpoints(t *testing.T, p stage, ids []string, messag
 		if d.storage.volume == "isolated" && (box.volumes == nil || !box.storageCurrent()) {
 			t.Fatal("missing queue placement guard")
 		}
-		s := &loadSender{dir: dir, box: box, fold: src.fold}
+		s := &loadSender{dir: dir, box: box, fold: src.fold, slow: true, plan: sourcePlan{Ceiling: hz}}
 		if d.lab != nil {
 			s.addresses = d.addr + "," + d.lab.other.addr
 			if i%2 == 1 {
@@ -591,7 +601,8 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 	progress := recoveryProgress(p, complete, resumed)
 	result := map[string]any{"profile": p.name, "journal": mode, "rate": p.rate, "seconds": p.seconds, "scheduled": count, "checks": checks,
 		"excluded_writer_roots": len(d.storage.exclusions),
-		"alternate_volume":      d.storage.volume, "source_on_alternate_volume": os.Getenv("LAB_SOURCE_ROOT") != "",
+		"ingest_window":         sources[0].window, "sender_rate": senders[0].plan.Ceiling,
+		"alternate_volume": d.storage.volume, "source_on_alternate_volume": os.Getenv("LAB_SOURCE_ROOT") != "",
 		"producer_restarts": restarts, "capacity_timeouts": timeouts, "resume_s": resumed, "caught_up_s": progress.caughtUp, "peak_prefix_lag": progress.peak,
 		"first_window_s": progress.firstWindow, "last_late_s": progress.lastLate,
 		"enqueue_backlog": observedBacklog(p, accepted), "confirmation_backlog": observedBacklog(p, complete),
@@ -706,8 +717,8 @@ func TestPollDistinguishesReceiptAndObserverWrites(t *testing.T) {
 func TestSlowestSourceUsesFirstSuccessfulHandoff(t *testing.T) {
 	f := sourceOffer{}
 	due := time.Unix(1000, 0)
-	f.record(due, due.Add(2*time.Second), due.Add(3*time.Second))
-	f.record(due, due.Add(4*time.Second), due.Add(5*time.Second))
+	f.record(due, due, due, due.Add(2*time.Second), due.Add(3*time.Second))
+	f.record(due, due, due, due.Add(4*time.Second), due.Add(5*time.Second))
 	clocks := []deliveryClock{{created: 6 * time.Second, offer: f}, {created: 2500 * time.Millisecond, offer: f}}
 	m := checkpointTail([]time.Duration{8 * time.Second, 7 * time.Second}, clocks)
 	if m["before_pipe_mean_ms"] != 2000 || m["pipe_write_mean_ms"] != 1000 || m["after_pipe_mean_ms"] != 3000 || m["pipe_overlaps"] != 0 {
