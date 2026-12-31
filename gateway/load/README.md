@@ -69,13 +69,16 @@ For an abrupt partition with a recoverable replication link, set `LAB_WAL_REJOIN
 
 For a coordinated stop, add `LAB_DRAIN_HANDOFF=1` to the planned run. The driver signals every [watcher](../README.md#queue-a-review-for-durable-delivery) at second 104, waits for each to finish its current attempt and then disconnects the writer. It keeps the writer isolated for at least six seconds before fencing. Watchers restart after promotion and both gateway restarts. Check `drained_watches` and the `drain` event. Arrivals continue throughout.
 
-The driver syncs 16 private [source files](../README.md#resume-a-retained-source) before timing begins. Set `OUTBOX_RATE` from 16 to 160 reviews per second across all sources. Each producer waits up to 500 ms to form a group and up to 45 seconds for space. Use these settings to compare the amount of work each sender takes on with the rate at which the receiver can confirm it.
+The driver syncs 16 private [source files](../README.md#resume-a-retained-source) before timing begins. Set `OUTBOX_RATE` from 16 to 160 reviews per second across all sources. Each producer waits up to 45 seconds for space. Use these settings to compare the amount of work each sender takes on with the rate at which the receiver can confirm it.
 
 | Setting | Default | Range per source |
 | --- | --- | --- |
+| `OUTBOX_WAIT` | 500 ms | `1ms` to `1s` to collect a group before enqueue |
 | `LOAD_INGEST_WINDOW` | 4 | 1 to 8 pending reviews, up to `LOAD_MAX_AHEAD` when set |
 | `LOAD_SENDER_RATE` | 40 | 1 to 40 HTTP attempts per second |
 | `LOAD_FLUSH_AFTER` | 250 ms | `1ms` to `1s` for the [age of the oldest unsaved reply](../README.md#commit-a-group) before another send |
+
+With two gateways, `LOAD_ROUTE_POLICY=split` gives each half of the senders a different first choice. Set `LOAD_ROUTE_POLICY=shared` to give all senders the same first choice. Both modes use the same addresses and retry rules. Compare all response codes and attempts without a reply. A busy first choice can return HTTP 429 even when the other gateway has room.
 
 Set `LOAD_MAX_AHEAD=12` to pause each source 12 lines beyond the last consecutive receipt the observer verified. The driver also sets [`ingest -max-ahead`](../README.md#resume-a-retained-source) to the same limit. Choose 4 to 4096 lines per source or leave the variable unset. A 45-second wait for checkpoint progress counts as a capacity timeout.
 
@@ -123,6 +126,10 @@ Use disk-backed mounts and confirm the physical layout independently. A device n
 ### Reading the checkpoint report
 
 The `CHECKPOINT` line measures time from scheduled arrival. `receipt_p99_ms` ends when the sender validates the HTTP reply. The observer runs [`outbox checkpoint -advance`](../README.md#resume-a-retained-source) about once a second per queue. It follows full pages immediately and checks the final result against a separate full scan. Its enqueue and confirmation times include polling, command startup, verification and sync. A later receipt waits for any earlier gap in that file. Each backlog gives the peak at one-second samples, the number still outstanding at the end of arrivals and the extra time to finish.
+
+To follow the [receipt stream](../README.md#receipt-stream), set `LOAD_CHECKPOINT_STREAM=1` and `LOAD_RECEIPT_CHECKPOINT=1`. The observer reads complete checkpoint lines from each watcher in place of the periodic command. A restart can repeat a position. The final full audit still runs in a separate process.
+
+A streamed checkpoint can first reveal an enqueue after its receipt arrives. Compare `receipt_p99_ms` across modes to isolate the time to a validated HTTP reply. Use `observed_confirmation_p99_ms` to include the time until the producer can act on a consecutive prefix.
 
 With `LOAD_TIMINGS=1`, `slowest_confirmations` tracks the 1% of reviews that took longest to confirm. The means cover the wait until the producer records its enqueue timestamp, the journal write and queue delay including retries, the last HTTP attempt and the wait for the observer. The producer timestamps each entry to the millisecond before syncing it.
 
@@ -182,6 +189,8 @@ for groups in 0 1; do
 done
 ```
 
+With grouped writes, use `LOAD_COMMIT_LIMIT=4` to cap each transaction at four reviews. The default is eight. Compare `created_per_commit` with `commit_limit` and `queue_deferrals` in the timing report. Retries can share a group without creating a new receipt.
+
 To isolate the cost of the rollback journal, hold both waits constant and change only the journal setting. Each run starts with a fresh index. Use the same settings with `PROFILE=durable-faults` to measure receipt latency through a restart and a blocked writer.
 
 ```sh
@@ -230,6 +239,7 @@ The receipt clock starts at scheduled arrival and stops when the sender validate
 | `outage.slowest` | Mean time in each phase for the same slowest 1% of reviews, including any that started before isolation. |
 | `outage.p99_ms` | Time from the start of promotion to a verified reply for reviews due during isolation, at the 99th percentile for that subset. |
 | `sender_timings.post.outcomes` | Completed sender attempts, including 503s, 429s and attempts with no HTTP status. An interrupted process can lose its last timing sample. |
+| `sender_timings.post.after_503` | Attempts whose previous saved status for that ID was 503. A 201 counts as `created`, a 200 as `replayed`. Other outcomes retain their usual labels. An interrupted attempt may leave the previous status unchanged. |
 | `sender_timings.post.outcomes_5s` | Sender attempts by completion time, including the drain. The keys give the start of each five-second interval in seconds. |
 | `refusals_5s` | Reasons the gateways logged a 429 or 503 in each interval. A disconnected sender can miss the response. The windows cannot pair individual attempts. |
 | `queue_deferrals` | Requests the gateway pulled from the commit queue because an earlier group reported a storage failure. The worker never saw these requests on that pass. |

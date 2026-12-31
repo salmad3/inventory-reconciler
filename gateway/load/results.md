@@ -15,6 +15,34 @@ In separate tests of the [shutdown audit](README.md#after-a-drain-timeout), a lo
 | SQLite | 270 | 292 | 5 | 1 | 86 |
 | PostgreSQL | 266 | 290 | 3 | 3 | 88 |
 
+## Checkpoint delivery under load
+
+If senders fall behind during a partition, try the [receipt stream](../README.md#receipt-stream) with the usual split between gateways. In the [earlier 40.80 s run](#source-backlog-during-failover), the driver reached the slowest 1% of reviews an average of 33.06 s late. With streaming, the driver can offer the next line as soon as it sees a durable checkpoint.
+
+Each trial repeated the [competing writes](#source-backlog-during-failover) at 48 reviews per second per receiver. Each PostgreSQL source allowed eight pending reviews, eight attempts per second and 12 lines beyond its checkpoint. Senders collected input for up to 500 ms and saved replies at a one-second threshold. The gateways allowed one second for admission and 25 ms to form groups of up to eight reviews. The last three rows each change one setting from the streamed run.
+
+Times measure PostgreSQL p99 from scheduled arrival to observed confirmation. The 503 columns separate the planned handoff from the sudden partition. The other attempt counts cover both routes.
+
+| Configuration | Planned | Sudden | Planned 503 | Sudden 503 | HTTP 429 | No status |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Poll every second | 32.90 s | 37.79 s | 0 | 11 | 31 | 306 |
+| Stream checkpoints | 23.71 s | 26.15 s | 0 | 13 | 45 | 306 |
+| Prefer the same gateway | 23.91 s | 27.52 s | 0 | 16 | 234 | 310 |
+| Limit commits to four reviews | 66.02 s | 67.70 s | 4 | 7 | 36 | 304 |
+| Collect input for up to one second | 38.35 s | 31.54 s | 8 | 10 | 55 | 306 |
+
+On the sudden route, p99 to a validated HTTP reply fell from 36.45 s with polling to 25.47 s with streaming. The peak backlog fell from 1,785 reviews to 1,186. The driver still reached the slowest 1% an average of 20.90 s late.
+
+All workloads shared one physical SSD. The competing writers completed between 1,653 and 2,340 commits per trial. Mean PostgreSQL log sync time on the sudden route during seconds 115–180 ranged from 48.64 to 66.29 ms. One run per setting cannot separate the effect of streaming from changes in host load.
+
+### Retries after a 503
+
+With the original group size and split routing, the streamed run recorded seven lookup failures and six other database connection failures during the sudden partition. Of the [attempts following a saved 503](README.md#read-the-timing-report), 11 returned new receipts, one returned HTTP 429 and one ended without an HTTP status.
+
+With the [four-review limit](../README.md#commit-waiting-reviews-together), the gateway deferred six queued requests on the sudden route. All seven retries after a 503 returned existing receipts. A smaller group limited exposure to each failed write, but the backlog peaked at 3,068 reviews. With the longer input wait, eight requests on the planned route exceeded the worker deadline. Their retries also returned existing receipts. Preserve the ID and bytes until the sender saves the receipt.
+
+Each trial verified 43,200 receipts and both PostgreSQL replicas. Both PostgreSQL receivers missed the [recovery target](README.md#reading-the-checkpoint-report) with polling. All four receivers met it in each streamed trial, including the two SQLite controls that continued polling.
+
 ## Source backlog during failover
 
 In the [133.80 s handoff](#postgresql-log-placement-and-handoff), the slowest 1% of reviews spent an average of 128.82 s waiting for the driver to start writing them to the producer. The last HTTP attempt averaged 344 ms. In the same trial, both PostgreSQL receivers still had over 5,500 reviews outstanding when arrivals stopped.

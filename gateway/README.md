@@ -174,6 +174,8 @@ The listener accepts a loopback or private IP literal. Restrict routing and fire
 
 If the receiver spends most of its time waiting for writes, [compare delivery times](load/README.md#receiver-commits) with `-commit-groups`. This option uses one worker per gateway. Set `-warm-workers` to zero or one. By default the worker takes the oldest waiting reviews as soon as it is free. A group can contain up to eight requests and 1 MiB of combined bodies.
 
+To limit how many reviews share one uncertain write, set `-commit-limit 4` with `-commit-groups`. The limit accepts one to eight reviews per gateway transaction. A smaller group can require more disk syncs for the same traffic. Admission still allows eight active requests per gateway. A disconnect can affect both gateways and interrupt replies to earlier commits.
+
 If the worker alternates between single reviews and large groups, try `-commit-wait 5ms`. This gives callers taking over released slots time to join the next write. The wait also adds latency when traffic is light. It ends early when the group fills or the next review needs a separate group. New arrivals never reset the timer. The maximum is 25 ms.
 
 The nine-second worker budget includes queue time and the wait to fill a group. The earliest deadline applies to the group. The gateway starts a separate group if adding the next request would put the deadlines more than one second apart.
@@ -335,7 +337,7 @@ Retain each input until a complete output line confirms its ID and digest. An in
 
 After delivery, `outbox show` includes `receipt_unix_us` for new confirmations. It records when the sender observed the successful reply, before the confirmation was persisted. The optional `final_attempt_us` field measures the last successful HTTP attempt, including receipt validation. Older records can lack both fields.
 
-For a private investigation, add `-timings` to `outbox drain`. It writes one JSON record per completed sender operation to standard error. Redirect it to a protected, fast sink. An unread pipe can delay the sender. The samples contain a phase, an end timestamp and elapsed microseconds. Each completed POST also records one of five outcomes. These distinguish verified receipts, HTTP 429, HTTP 503, retryable attempts with no status, and all other failures. They can reveal traffic patterns. Preserve the normal outbox and receipt checks even when collecting diagnostics.
+For a private investigation, add `-timings` to `outbox drain`. It writes one JSON record per completed sender operation to standard error. Redirect it to a protected, fast sink. An unread pipe can delay the sender. The samples contain a phase, an end timestamp and elapsed microseconds. Each completed POST also records one of five outcomes. These distinguish verified receipts, HTTP 429, HTTP 503, retryable attempts with no status, and all other failures. If the previous saved status for that same ID was 503, `after_503` distinguishes a new receipt from a replay or another failure. The samples can reveal traffic patterns. Preserve the normal outbox and receipt checks even when collecting diagnostics.
 
 ### Resume a retained source
 
@@ -379,11 +381,24 @@ Each call checks the previous boundary receipt at `checked_after`, then examines
 
 If line 3 stalls, later receipts free slots in the pending window. To limit how far the producer can go past that gap, add `-max-ahead 12` to the `ingest` command on every start. With two consecutive receipts saved in the checkpoint, the producer can queue through line 14. Line 15 waits for the checkpoint to move.
 
-Use an indexed source queue and set `-window` explicitly. Set `-max-ahead` at least as high as the window and at most 4096. Omitting it or setting it to zero disables this extra limit. Keep polling with `checkpoint -advance`. A full check alone leaves the saved position unchanged. If the capacity wait expires, the producer exits with status 75. Retain the file and check for a stalled poll or a missing receipt before restarting.
+Use an indexed source queue and set `-window` explicitly. Set `-max-ahead` at least as high as the window and at most 4096. Omitting it or setting it to zero disables this extra limit. Advance the saved position by polling or using the receipt stream below. A full check alone leaves that position unchanged. If the capacity wait expires, the producer exits with status 75. Retain the file and check for a stalled poll or a missing receipt before restarting.
 
 For frequent polling on an indexed source queue, add `-advance` to `outbox drain`. The consumer saves each group of receipts and checks up to 128 consecutive lines in the same transaction. If an earlier receipt is missing, the consumer saves later receipts and stops advancing at the gap. A damaged checkpoint aborts the entire write.
 
-Keep polling with `checkpoint -advance`. The consumer can move `checked_after` ahead of the previous poll. An idle poll still verifies the boundary and syncs the journal. In a [paired test](load/results.md#checkpoint-frequency), only the default mode met the recovery target. Compare [writes and latency](load/README.md#reading-the-checkpoint-report) on your storage before enabling this option.
+If you poll with `checkpoint -advance`, the consumer can move `checked_after` beyond the position you last observed. An idle poll still verifies the boundary and syncs the journal. In a [paired test](load/results.md#checkpoint-frequency), only the default mode met the recovery target. Compare [writes and latency](load/README.md#reading-the-checkpoint-report) on your storage before enabling this option.
+
+#### Receipt stream
+
+If your producer waits for each checkpoint, have the consumer report progress directly. On an indexed queue, start one watcher and read its standard output continuously.
+
+```sh
+private/gateway outbox drain -dir "$queue" -identity "$client" \
+  -to "$origin" -watch -advance -emit-checkpoints
+```
+
+The watcher replaces progress counts with one JSON line per checkpoint. It syncs the starting position and reports it even when the queue is empty. The watcher reports subsequent advances once the journal commits them. A full page triggers another bounded check. A slow reader can stall the watcher while it writes the next line. The watcher releases the journal lock before writing.
+
+Check the source ID and use `confirmed_through` as an absolute position. For a 12-line window, a value of 40 lets you offer lines through 52. Seeing 40 again after a restart grants no extra space. Discard a partial output line and restart the watcher on the same queue. Keep the original file until the full audit succeeds.
 
 If progress stops, check the first line after `confirmed_through`. If it falls beyond `enqueued_through`, check the producer and resume from the original file. Otherwise, use [`outbox show`](#queue-a-review-for-durable-delivery) with that line’s message ID. A missing reply can leave the review pending even after the receiver saved it.
 
