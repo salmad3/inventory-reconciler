@@ -141,6 +141,8 @@ The driver uses a monotonic clock for arrivals and observations. It reads the wa
 
 With `LOAD_MAX_AHEAD`, compare `source_window.peak` (the largest lead for one source) with `limit`. The report sums `waits` across sources and gives the longest individual wait in `longest_wait_ms`. Check `enqueue_backlog` too. Reviews waiting in the input files still count toward [confirmation latency](results.md#competing-writers-and-source-limits).
 
+To make the driver wait for space before handing off a line, set `LOAD_MAX_AHEAD` equal to `LOAD_INGEST_WINDOW`. With both at eight, the driver waits for the receipt for line one before it offers line nine. A timing sample that reports a capacity refusal with matching limits fails the trial. Check the number of lines still waiting at the source before judging the effect on delivery.
+
 Use `source_5s` with `LOAD_TIMINGS=1` to locate a growing queue. Each interval counts arrivals due, lines offered to the producer, verified replies and confirmations observed at the checkpoint. The first interval starts at second zero. A completion at exactly five seconds falls in the next interval. The report continues through the final drain.
 
 | At the end of the interval | Reviews still waiting |
@@ -162,7 +164,7 @@ When `awaiting_reply` grows, compare `producer_5s` with `sender_timings`. With `
 | `access_us` | Microseconds spent preparing the successful attempt, acquiring the lock, opening the journal and checking its identity. |
 | `commit_us` | Microseconds from the end of the transaction callback through commit, close and unlock. |
 
-Divide each duration by `groups` for the mean per group. The timings exclude the wait to collect a batch. A killed producer can lose its last sample. Check delivery against the receipts and the retained files.
+Divide each duration by `groups` for the mean per group. The timings exclude the wait to collect a batch. A killed producer can lose its last sample. `producer_rows_without_timing` counts rows missing from those samples. The driver allows one unreported group per interrupted process. A capacity timeout can discard the entire process trace and always fails the trial. Check delivery against the receipts and the retained files.
 
 Each backlog includes `floor_p99_ms`, the [lower bound](../tail_test.go) on its p99 given the peak number waiting and the arrival rate. If the enqueue floor alone exceeds the confirmation target, the run has already missed it. Later retries can recover receipts but cannot erase that wait.
 
@@ -266,6 +268,8 @@ The receipt clock starts at scheduled arrival and stops when the sender validate
 | `sender_timings.post.outcomes` | Completed sender attempts, including 503s, 429s and attempts with no HTTP status. An interrupted process can lose its last timing sample. |
 | `sender_timings.post.after_503` | Attempts whose previous saved status for that ID was 503. A 201 counts as `created`, a 200 as `replayed`. Other outcomes retain their usual labels. An interrupted attempt may leave the previous status unchanged. |
 | `sender_timings.post.outcomes_5s` | Sender attempts by completion time, including the drain. The keys give the start of each five-second interval in seconds. |
+| `lock_timeouts` | PostgreSQL lock timeouts by gateway and lock strength, including waits that ended in a successful retry. |
+| `lock_waits_5s` | The `waits` total counts timeouts. One delivery per group reports those waits. Its outcome adds one to `receipts` (200 or 201), `unavailable` (503) or `other` in the interval when the log arrived. |
 | `refusals_5s` | Reasons the gateways logged a 429 or 503 in each interval. A disconnected sender can miss the response. The windows cannot pair individual attempts. |
 | `queue_deferrals` | Requests the gateway pulled from the commit queue because an earlier group reported a storage failure. The worker never saw these requests on that pass. |
 | `standby_deferrals` | Requests that returned to the storage check after a read-only standby lookup failed. These can still succeed. |

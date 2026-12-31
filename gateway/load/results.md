@@ -15,6 +15,30 @@ In separate tests of the [shutdown audit](README.md#after-a-drain-timeout), a lo
 | SQLite | 270 | 292 | 5 | 1 | 86 |
 | PostgreSQL | 266 | 290 | 3 | 3 | 88 |
 
+## Delivery locks and upstream limits
+
+When several reviews return 503 together, compare `refusals_5s` with [`lock_waits_5s`](README.md#read-the-timing-report). A group can time out on the same lock several times. One delivery reports the waits for the group.
+
+In a local PostgreSQL drill, one worker held the ordered delivery lock. Another worker paused for 500 ms within its 7.5 s retry budget before trying to write eight reviews. The first worker released the lock after the seventh timeout. The original receiver refused all eight because another 900 ms wait would exceed its budget. With a [shorter final wait](../README.md#commit-waiting-reviews-together), all eight returned 201. Replaying the batch returned the same receipts with status 200. Holding the lock through the deadline produced eight 503s and no writes. Replay after release stored all eight.
+
+The [four workloads](#producer-waits-under-contention) shared one SSD. Each kept the 500 ms collection wait, 48 arrivals per second and eight pending reviews per source. The lead is the maximum number of lines the driver can offer beyond the last verified checkpoint. PostgreSQL p99 includes time waiting in the input file. Attempt counts combine both routes.
+
+| Receiver | Lead | Planned p99 | Sudden p99 | 503 | 429 | No status |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original | 12 | 30.95 s | 29.86 s | 8 | 64 | 300 |
+| Shorter final wait | 12 | 17.66 s | 21.75 s | 7 | 4 | 307 |
+| Repeat | 12 | 28.45 s | 34.11 s | 8 | 65 | 310 |
+| Shorter final wait | 8 | 19.90 s | 15.46 s | 9 | 36 | 295 |
+| Repeat | 8 | 16.32 s | 20.23 s | 5 | 27 | 298 |
+
+Both original PostgreSQL receivers missed the [recovery target](README.md#reading-the-checkpoint-report). All four revised trials recovered during arrivals and verified 172,800 receipts and 115,200 replica rows in total. All 29 HTTP 503s in those trials coincided with broken database connections during sudden isolation.
+
+At second 220 in the 34.11 s run, the driver had yet to reach 1,431 of 1,639 outstanding reviews on the sudden route. For the slowest 1%, it reached the line an average of 25.92 s late. The final HTTP attempt averaged 148 ms.
+
+With [both limits set to eight](README.md#reading-the-checkpoint-report), the sudden-route drivers waited for checkpoint progress 1,305 and 1,409 times. Neither run recorded a journal capacity refusal. Nine deliveries accounted for 50 lock timeouts across both routes. All nine returned receipts. Storage speed also varied. Mean log sync time on the sudden route during seconds 115–180 ranged from 42.41 to 69.38 ms across the revised trials. The lower p99 with matching limits needs confirmation on independent devices.
+
+A separate experiment added newly available rows to blocked batches. At a lead of 12, sudden-route p99 reached 31.62 s and 33.70 s. All four receivers missed recovery in the second trial. At a lead of eight the planned route missed recovery. The producer still keeps each collected batch separate.
+
 ## Producer waits under contention
 
 If a full queue keeps the producer waiting, compare `OUTBOX_WAIT=750ms` with the [500 ms setting](#checkpoint-delivery-under-load). At three reviews per second per source, a third review can join the batch after 667 ms. On the sudden route the producers recorded 4,706 and 4,631 completed groups, compared with 5,884 at 500 ms. Each run covered 14,400 reviews on that route.
