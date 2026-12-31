@@ -29,7 +29,7 @@ from inventory_core.receiver import (
 from inventory_core.replication import Pair, validate
 from inventory_core.storage import InvalidStore, StoreFault
 from tests.cases import ident, review
-from tests.cluster import Lab, WaitSampler, temporary_cluster, wait_for
+from tests.cluster import Lab, WaitSampler, temporary_cluster, wait_for, wal_compression
 from tests.test_receiver import MESSAGE, PARTNER, PIN, provision
 
 
@@ -182,16 +182,16 @@ class StorageSamples(TestCase):
             self.assertIn("wal_records, wal_fpi, wal_buffers_full", sql)
 
     def test_lab_wal_compression_is_explicit(self):
-        with TemporaryDirectory() as parent:
+        with patch.dict(os.environ):
+            os.environ.pop("LAB_WAL_COMPRESSION", None)
+            self.assertEqual(wal_compression(), "off")
             for name in ("off", "pglz"):
-                with patch.dict(os.environ, LAB_WAL_COMPRESSION=name):
-                    self.assertEqual(Lab(Path(parent)).wal_compression, name)
+                os.environ["LAB_WAL_COMPRESSION"] = name
+                self.assertEqual(wal_compression(), name)
             for name in ("", "on", "pglz\nfsync=off"):
-                with (
-                    patch.dict(os.environ, LAB_WAL_COMPRESSION=name),
-                    self.assertRaisesRegex(ValueError, "LAB_WAL_COMPRESSION"),
-                ):
-                    Lab(Path(parent))
+                os.environ["LAB_WAL_COMPRESSION"] = name
+                with self.assertRaisesRegex(ValueError, "LAB_WAL_COMPRESSION"):
+                    wal_compression()
 
     def test_reread_inconsistent_positions_once(self):
         sample = WaitSampler(None)

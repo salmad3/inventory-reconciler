@@ -28,6 +28,13 @@ NODES = ("alpha", "bravo", "charlie")
 COMMAND_TIMEOUT = 35
 
 
+def wal_compression():
+    mode = os.environ.get("LAB_WAL_COMPRESSION", "off")
+    if mode not in ("off", "pglz"):
+        raise ValueError("LAB_WAL_COMPRESSION must be off or pglz")
+    return mode
+
+
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -253,9 +260,7 @@ class Lab:
         if buffers not in ("32", "128"):
             raise ValueError("LAB_BUFFER_MB must be 32 or 128")
         self.buffer_mb = int(buffers)
-        self.wal_compression = os.environ.get("LAB_WAL_COMPRESSION", "off")
-        if self.wal_compression not in ("off", "pglz"):
-            raise ValueError("LAB_WAL_COMPRESSION must be off or pglz")
+        self.wal_compression = wal_compression()
         self.wal_sync = os.environ.get("LAB_WAL_SYNC", "")
         if self.wal_sync not in ("", "fsync_writethrough"):
             raise ValueError("LAB_WAL_SYNC must be fsync_writethrough or unset")
