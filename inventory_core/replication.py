@@ -9,6 +9,8 @@ from pathlib import Path
 
 from .storage import InvalidStore, StoreFault
 
+PAIR_LOCK_MS = 900
+
 _PRIVATE = tuple(
     ipaddress.ip_network(n)
     for n in (
@@ -117,7 +119,7 @@ class Pair:
             target_session_attrs="read-write" if role == "primary" else "standby",
             autocommit=True,
             options="-c search_path=inventory,pg_catalog -c synchronous_commit=remote_apply "
-            "-c lock_timeout=900 -c statement_timeout=4000 -c idle_in_transaction_session_timeout=8000",
+            f"-c lock_timeout={PAIR_LOCK_MS} -c statement_timeout=4000 -c idle_in_transaction_session_timeout=8000",
         )
 
     def open(self):

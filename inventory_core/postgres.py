@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
 
-from .replication import Pair
+from .replication import PAIR_LOCK_MS, Pair
 from .storage import InvalidStore, StoreFault
 
 
@@ -130,7 +130,9 @@ class Session:
         return self.conn
 
     @contextmanager
-    def transaction(self, write, *, delivery=False, lock=DeliveryLock.CONCURRENT):
+    def transaction(
+        self, write, *, delivery=False, lock=DeliveryLock.CONCURRENT, lock_deadline=None
+    ):
         waiting = checking = False
         try:
             conn = self.connect()
@@ -144,9 +146,21 @@ class Session:
                 # Even the last attempt takes its lock before its snapshot.
                 # Do not upgrade a lock inside a transaction that already read.
                 if delivery and write:
+                    # Compute the remaining allowance after reopening the
+                    # transaction. A zero lock_timeout disables the limit.
+                    shortened = False
+                    if lock_deadline is not None:
+                        ms = int((lock_deadline - time.monotonic()) * 1000)
+                        if ms < 1:
+                            raise StoreFault("delivery_lock_timeout")
+                        if ms < PAIR_LOCK_MS:
+                            conn.execute(f"SET LOCAL lock_timeout = {ms}")
+                            shortened = True
                     waiting = True
                     conn.execute(lock.value)
                     waiting = False
+                    if shortened:
+                        conn.execute("SET LOCAL lock_timeout = DEFAULT")
                 if self.pair:
                     checking = delivery and write
                     self.pair.guard(conn)

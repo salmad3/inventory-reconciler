@@ -169,12 +169,15 @@ def transaction(
     session=None,
     administrative=False,
     lock=DeliveryLock.CONCURRENT,
+    lock_deadline=None,
 ):
     config = database_config(root)
     if session is not None:
         if session.config != config:
             raise Unavailable
-        with session.transaction(write, delivery=not administrative, lock=lock) as db:
+        with session.transaction(
+            write, delivery=not administrative, lock=lock, lock_deadline=lock_deadline
+        ) as db:
             yield db
     elif config is not None:
         # A delivery must retain both connections through the receipt check.
@@ -342,7 +345,8 @@ def _commit(root, reviews, session, began, *, grouped=False, persist_journal=Fal
     serializations = 0
     attempt = 0
     paired = session is not None and session.pair is not None
-    lock_retries, interval = (7, 0.9) if paired else (1, 3.0)
+    lock_retries = 7 if paired else 1
+    lock_deadline = None
     standby_delay = 0.05
     while True:
         lock = DeliveryLock.CONCURRENT
@@ -358,6 +362,7 @@ def _commit(root, reviews, session, began, *, grouped=False, persist_journal=Fal
                 write=True,
                 session=session,
                 lock=lock,
+                lock_deadline=lock_deadline,
             ) as db:
                 if persist_journal:
                     # BEGIN IMMEDIATE pins the journal mode. Select a rollback
@@ -401,13 +406,16 @@ def _commit(root, reviews, session, began, *, grouped=False, persist_journal=Fal
         except DeliveryLockTimeout:
             # Only a rolled-back LOCK before the snapshot qualifies. Keep
             # the same lock strength, even on the last serializable attempt.
-            # Limit nominal lock waits across all attempts. The gateway's
-            # independent nine-second deadline still covers the whole frame.
-            if (
-                session is None
-                or lock_retries == 0
-                or time.monotonic() + interval > began + RETRY_BUDGET
-            ):
+            # A paired worker can shorten the next lock wait to the time
+            # left in the original budget. Never restart the clock.
+            if session is None or lock_retries == 0:
+                raise
+            deadline = began + RETRY_BUDGET
+            if paired:
+                if time.monotonic() >= deadline:
+                    raise
+                lock_deadline = deadline
+            elif time.monotonic() + 3.0 > deadline:
                 raise
             lock_retries -= 1
         except RetryTransaction as conflict:

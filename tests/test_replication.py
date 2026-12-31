@@ -1078,6 +1078,34 @@ class Streaming(TestCase):
             self.assertEqual(result["status"], 200)
             self.assertEqual(lab.compare(), 0)
 
+    def test_ordered_delivery_can_use_a_partial_last_lock_wait(self):
+        with temporary_cluster() as lab:
+            root, body, _, _, cfg = self.reviewer(lab)
+            with (
+                closing(Session(cfg)) as holder,
+                closing(Session(cfg)) as worker,
+                ThreadPoolExecutor(max_workers=1) as pool,
+                patch("inventory_core.receiver.RETRY_BUDGET", 1.6),
+            ):
+                conn = worker.connect()
+                # A second full 900 ms wait cannot fit. Release the real
+                # lock only after PostgreSQL rolled back the first attempt.
+                with holder.transaction(True, delivery=True, lock=DeliveryLock.ORDERED):
+                    pending = pool.submit(
+                        receive, root, PIN, MESSAGE, body, session=worker
+                    )
+                    wait_for(lambda: bool(worker.lock_waits), 4)
+                first = pending.result(4)
+                self.assertEqual(first["status"], 201)
+                self.assertEqual(worker.lock_waits, {"ORDERED": 1})
+                self.assertIs(worker.conn, conn)
+                self.assertEqual(
+                    conn.execute("SHOW lock_timeout").fetchone(), ("900ms",)
+                )
+                again = receive(root, PIN, MESSAGE, body, session=worker)
+                self.assertEqual(again, first | {"status": 200})
+            self.assertEqual(lab.compare(), 1)
+
     def test_prewrite_guard_cannot_outlive_the_group_deadline(self):
         with temporary_cluster() as lab:
             root, _, _, _, cfg = self.reviewer(lab)
@@ -1097,6 +1125,45 @@ class Streaming(TestCase):
                 probe.assert_called_once()
                 review.write.assert_not_called()
                 self.assertEqual(lab.compare(), 0)
+
+    def test_partial_lock_wait_expires_before_guard_and_resets(self):
+        with temporary_cluster() as lab:
+            _, _, _, _, cfg = self.reviewer(lab)
+            with (
+                closing(Session(cfg)) as holder,
+                closing(Session(cfg)) as worker,
+                patch("inventory_core.postgres.time") as clock,
+            ):
+                conn = worker.connect()
+                clock.monotonic.return_value = 100.0
+                with (
+                    holder.transaction(True, delivery=True, lock=DeliveryLock.ORDERED),
+                    patch.object(worker.pair, "guard") as guard,
+                    self.assertRaises(StoreFault) as caught,
+                    worker.transaction(
+                        True,
+                        delivery=True,
+                        lock=DeliveryLock.ORDERED,
+                        lock_deadline=100.1,
+                    ),
+                ):
+                    self.fail("acquired a conflicting lock")
+                self.assertEqual(caught.exception.cause, "delivery_lock_timeout")
+                self.assertEqual(worker.lock_waits, {"ORDERED": 1})
+                guard.assert_not_called()
+                with worker.transaction(True, delivery=True, lock_deadline=100.25):
+                    self.assertEqual(
+                        conn.execute("SHOW lock_timeout").fetchone(), ("900ms",)
+                    )
+                # A sub-millisecond budget must never become an unlimited wait.
+                with (
+                    self.assertRaises(StoreFault) as caught,
+                    worker.transaction(True, delivery=True, lock_deadline=100.0005),
+                ):
+                    self.fail("started a delivery past its lock budget")
+                self.assertEqual(caught.exception.cause, "delivery_lock_timeout")
+                self.assertEqual(worker.lock_waits, {"ORDERED": 1})
+            self.assertEqual(lab.compare(), 0)
 
     def test_paused_replay_before_group_write_releases_the_lock(self):
         self.check_group_pause("guard", 1)
