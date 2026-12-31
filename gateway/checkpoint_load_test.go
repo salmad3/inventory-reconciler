@@ -77,6 +77,7 @@ type checkpointTrace struct {
 	source, queue, path, binary string
 	peer, rate, rows            int
 	window                      int
+	dwell                       time.Duration
 	started                     time.Time
 	accepted, complete          []time.Duration
 	last                        sourceStatus
@@ -194,7 +195,7 @@ func (p *checkpointTrace) send(ctx context.Context) error {
 	}
 	defer f.Close()
 	in := bufio.NewReaderSize(f, 2*maxBody)
-	cmd := p.command(ctx, "ingest", "-source-id", p.source, "-window", strconv.Itoa(p.window), "-wait", "500ms", "-capacity-wait", "45s")
+	cmd := p.command(ctx, "ingest", "-source-id", p.source, "-window", strconv.Itoa(p.window), "-wait", p.dwell.String(), "-capacity-wait", "45s")
 	if p.feed != nil {
 		cmd.Args = append(cmd.Args, "-max-ahead", strconv.Itoa(p.feed.limit))
 	}
@@ -268,6 +269,7 @@ func (p *checkpointTrace) produce(ctx context.Context, killAt time.Duration) err
 
 func (d *service) retainedSources(t *testing.T, p stage, messages io.Reader) []*checkpointTrace {
 	t.Helper()
+	dwell := loadGroupWait(t)
 	sources := make([]*checkpointTrace, participants)
 	files := make([]*os.File, participants)
 	for i := range sources {
@@ -275,7 +277,7 @@ func (d *service) retainedSources(t *testing.T, p stage, messages io.Reader) []*
 		check(t, err)
 		t.Cleanup(func() { _ = file.Close() })
 		files[i] = file
-		sources[i] = &checkpointTrace{peer: i, window: 4, rate: p.rate, source: uuid(5000 + i), path: file.Name(), queue: filepath.Join(d.storage.senders, fmt.Sprintf("queue-%d", i)), binary: d.binary}
+		sources[i] = &checkpointTrace{peer: i, window: 4, dwell: dwell, rate: p.rate, source: uuid(5000 + i), path: file.Name(), queue: filepath.Join(d.storage.senders, fmt.Sprintf("queue-%d", i)), binary: d.binary}
 	}
 	reader := bufio.NewReaderSize(messages, maxBody+1)
 	for i := range p.rate * p.seconds {
@@ -400,6 +402,21 @@ func TestRecoveryChecksOlderArrivalsInTheFinalWindow(t *testing.T) {
 	}
 }
 
+// Change only the preference order. Both gateways keep the same HTTP
+// origin, certificate checks, failure rotation and retry budgets.
+func checkpointRoutes(policy string, peer int, first, second string) (string, error) {
+	switch policy {
+	case "", "split":
+		if peer%2 == 1 {
+			first, second = second, first
+		}
+	case "shared":
+	default:
+		return "", errors.New("expected LOAD_ROUTE_POLICY=split or shared")
+	}
+	return first + "," + second, nil
+}
+
 func (d *service) measureCheckpoints(t *testing.T, p stage, ids []string, messages io.Reader, mode string) {
 	t.Helper()
 	modeFlag := os.Getenv("LOAD_RECEIPT_CHECKPOINT")
@@ -417,6 +434,13 @@ func (d *service) measureCheckpoints(t *testing.T, p stage, ids []string, messag
 		if err != nil || !validFlushAfter(flushAfter) {
 			t.Fatal("expected LOAD_FLUSH_AFTER from 1ms to 1s")
 		}
+	}
+	policy := os.Getenv("LOAD_ROUTE_POLICY")
+	if policy != "" && d.lab == nil {
+		t.Fatal("LOAD_ROUTE_POLICY requires two gateways")
+	}
+	if policy == "" {
+		policy = "split"
 	}
 	sources := d.retainedSources(t, p, messages)
 	senders := make([]*loadSender, len(ids))
@@ -448,10 +472,8 @@ func (d *service) measureCheckpoints(t *testing.T, p stage, ids []string, messag
 		}
 		s := &loadSender{events: src.events, dir: dir, box: box, fold: src.fold, flushAfter: flushAfter, slow: true, plan: sourcePlan{Ceiling: hz}}
 		if d.lab != nil {
-			s.addresses = d.addr + "," + d.lab.other.addr
-			if i%2 == 1 {
-				s.addresses = d.lab.other.addr + "," + d.addr
-			}
+			s.addresses, err = checkpointRoutes(policy, i, d.addr, d.lab.other.addr)
+			check(t, err)
 		}
 		s.start(t, d)
 		senders[i] = s
@@ -673,6 +695,17 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 		phases := phaseSummary(t, senders, start, p.seconds)
 		result["receipt_checkpoint"] = sources[0].fold
 		result["checkpoint_stream"] = sources[0].events != nil
+		result["ingest_wait"] = sources[0].dwell.String()
+		if d.lab != nil {
+			if len(senders[0].addresses) == 0 {
+				t.Fatal("missing routes")
+			}
+			policy := "split"
+			if senders[0].addresses == senders[1].addresses {
+				policy = "shared"
+			}
+			result["route_policy"] = policy
+		}
 		result["lines_advanced_by_sender"] = folded
 		result["checkpoint_poll_writes"] = saves
 		result["slowest_confirmations"] = checkpointTail(complete, clocks)

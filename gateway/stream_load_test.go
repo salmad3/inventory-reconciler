@@ -118,3 +118,18 @@ func (p *checkpointTrace) nextPage(ctx context.Context) (checkpointPageResult, e
 	err = json.Unmarshal(raw, &page)
 	return page, err
 }
+
+func TestCheckpointRouteOrder(t *testing.T) {
+	for _, tc := range []struct {
+		policy string
+		peer   int
+		want   string
+	}{
+		{"", 0, "a,b"}, {"split", 1, "b,a"}, {"shared", 0, "a,b"}, {"shared", 1, "a,b"}, {"random", 1, ""},
+	} {
+		got, err := checkpointRoutes(tc.policy, tc.peer, "a", "b")
+		if got != tc.want || (err != nil) != (tc.want == "") {
+			t.Fatal(tc, got, err)
+		}
+	}
+}
