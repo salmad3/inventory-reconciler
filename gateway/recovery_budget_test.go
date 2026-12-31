@@ -124,6 +124,9 @@ func TestPreflightReportsOnlyKnownCauses(t *testing.T) {
 
 func TestRecoveryAuditRetriesOnlyTransientPreflightFailures(t *testing.T) {
 	for stage, want := range map[string]bool{
+		"preflight worker_timeout": true,
+		"worker_timeout":           false, "warmup worker_timeout": false,
+		"preflight worker_protocol": false, "preflight storage_placement": false,
 		"preflight database_connect_timeout": true,
 		"preflight database_connection":      true, "preflight database_starting": true,
 		"preflight statement_cancelled": true, "preflight lock_timeout": true,

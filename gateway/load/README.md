@@ -170,7 +170,7 @@ Each backlog includes `floor_p99_ms`, the [lower bound](../tail_test.go) on its 
 
 If `before_journal_mean_ms` dominates and `enqueue_backlog` keeps growing, check the [retained inputs and storage placement](results.md#checkpoint-writes-and-cutover-recovery). Keep the original arrival clock running. Move competing writers off the device or reduce concurrent producers, then repeat at the same arrival rate before increasing queue capacity.
 
-The driver fails the trial if a gateway exits during startup or takes more than five seconds to listen. It waits up to 18 seconds per start to finish the receipt audit. If preflight reports a connection failure, database startup, statement cancellation or lock timeout, the driver can launch one fresh process. The original failure still counts. Scheduled arrivals continue throughout.
+The driver fails the trial if a gateway exits during startup or takes more than five seconds to listen. It waits up to 18 seconds per start to finish the receipt audit. If the read-only preflight times out or reports a connection failure, database startup, statement cancellation or lock timeout, the driver can launch one fresh process. The original failure still counts. Scheduled arrivals continue throughout.
 
 For the long runs, each sample must cover every review older than five seconds for 15 consecutive seconds after service returns. The final 15 samples must also pass. `caught_up_s` gives the end of the first qualifying interval, or zero on failure. The short smoke test checks correctness only.
 
