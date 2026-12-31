@@ -8,7 +8,7 @@ import socket
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1053,6 +1053,68 @@ class Streaming(TestCase):
         admin(root, "init")
 
         return root, body, reg, path, cfg
+
+    def test_disconnect_stage_never_decides_whether_to_repeat_a_write(self):
+        with temporary_cluster() as lab:
+            root, body, reg, _, cfg = self.reviewer(lab)
+            stages = ("prewrite", "write", "commit", "verify")
+            for index, stage in enumerate(stages):
+                with self.subTest(stage=stage), closing(Session(cfg)) as worker:
+                    message = ident(6000 + index)
+                    provision(root / "registers" / PARTNER / (message + ".json"), reg)
+                    self.check_interrupted_delivery(worker, root, message, body, stage)
+                    committed = stage in ("commit", "verify")
+                    self.assertEqual(lab.compare(), index + int(committed))
+                    retry = receive(root, PIN, message, body)
+                    self.assertEqual(retry["status"], 200 if committed else 201)
+                    self.assertEqual(lab.compare(), index + 1)
+
+    def check_interrupted_delivery(self, worker, root, message, body, stage):
+        conn = worker.connect()
+        transaction = conn.transaction
+        write = Prepared.write
+        written = False
+
+        @contextmanager
+        def interrupt(*args, **kwargs):
+            with transaction(*args, **kwargs):
+                yield
+            if not written:
+                return
+            # Drop the reply after a real replicated commit, or
+            # lose the connection just before reading its receipt.
+            conn.close()
+            if stage == "commit":
+                raise worker.driver.OperationalError("lost commit reply")
+
+        def insert(review, root, db):
+            nonlocal written
+            result = write(review, root, db)
+            written = True
+            if stage == "write":
+                conn.close()
+                db.execute("SELECT 1")
+            return result
+
+        guard = worker.pair.guard
+        checks = 0
+
+        def check(primary):
+            nonlocal checks
+            checks += 1
+            if checks == 2 and stage == "prewrite":
+                primary.close()
+            guard(primary)
+
+        with (
+            patch.object(worker.pair, "guard", check),
+            patch.object(Prepared, "write", insert),
+            patch.object(conn, "transaction", interrupt),
+            self.assertRaises(StoreFault) as caught,
+        ):
+            receive(root, PIN, message, body, session=worker)
+        self.assertEqual(caught.exception.cause, "connection_" + stage)
+        self.assertTrue(conn.closed)
 
     def test_preflight_recovers_after_two_stalled_primary_handshakes(self):
         import psycopg

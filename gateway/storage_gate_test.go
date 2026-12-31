@@ -201,6 +201,10 @@ func TestRetryOnlyReadOnlyStandbyLookup(t *testing.T) {
 			{"primary_guard", false, 503, 1},
 			{"standby_guard", false, 503, 1},
 			{"database_connection", false, 503, 1},
+			{"connection_prewrite", false, 503, 1},
+			{"connection_write", false, 503, 1},
+			{"connection_commit", false, 503, 1},
+			{"connection_verify", false, 503, 1},
 			{"replica_mismatch", false, 503, 1},
 		} {
 			var gate storageGate
@@ -237,6 +241,27 @@ func TestStandbyLookupKeepsOriginalDeadline(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestConnectionStagesPreserveOutageAndWriterEvidence(t *testing.T) {
+	for _, cause := range []string{"connection_prewrite", "connection_write", "connection_commit", "connection_verify"} {
+		d := decision{Status: 503, Cause: cause}
+		if !storageOutage(d) || deliveryCause(d) != cause || !d.validPhase(true, true) || !d.validPhase(false, true) {
+			t.Errorf("lost disconnect evidence for %s", cause)
+		}
+		// A single PostgreSQL delivery uses database locks without a pipe permit.
+		if !d.validPhase(false, false) {
+			t.Errorf("rejected an ungrouped PostgreSQL failure for %s", cause)
+		}
+		// A replay can verify an existing receipt before any writer permit.
+		if d.validPhase(true, false) != (cause == "connection_verify") {
+			t.Errorf("misplaced writer permit for %s", cause)
+		}
+		d.Status = 201
+		if d.validPhase(true, true) {
+			t.Errorf("accepted a success with %s", cause)
+		}
+	}
 }
 
 func TestLookupLabelsRequireReadOnlyGroup(t *testing.T) {

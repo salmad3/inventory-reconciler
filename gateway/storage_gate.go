@@ -166,7 +166,8 @@ func (g *storageGate) deliver(ctx context.Context, deadline time.Time, ready fun
 
 func storageOutage(r decision) bool {
 	switch deliveryCause(r) {
-	case "connection_lookup", "standby_lookup", "database_connection", "database_shutdown", "database_starting", "primary_guard", "standby_guard":
+	case "connection_lookup", "connection_prewrite", "connection_write", "connection_commit", "connection_verify",
+		"standby_lookup", "database_connection", "database_shutdown", "database_starting", "primary_guard", "standby_guard":
 		return true
 	}
 	return false

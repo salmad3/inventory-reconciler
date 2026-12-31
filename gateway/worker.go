@@ -294,8 +294,15 @@ func (p *process) exchange(ctx context.Context, pool *workerPool, grouped bool, 
 // Never accept a pre-write failure label after the writer permit crossed
 // the pipe. A broken exchange has an uncertain outcome and cannot be retried here.
 func (r decision) validPhase(grouped, granted bool) bool {
-	if r.Cause == "standby_lookup" || r.Cause == "connection_lookup" {
+	switch r.Cause {
+	case "standby_lookup", "connection_lookup":
 		return grouped && !granted && r.Status == 503
+	case "connection_prewrite", "connection_write", "connection_commit":
+		// Ungrouped PostgreSQL sessions acquire their own database locks.
+		return (!grouped || granted) && r.Status == 503
+	case "connection_verify":
+		// Replayed receipts need verification without a new writer permit.
+		return r.Status == 503
 	}
 	return true
 }

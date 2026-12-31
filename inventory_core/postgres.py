@@ -39,7 +39,7 @@ class RetryTransaction(StoreFault):
     """The current serializable transaction must be retried from scratch."""
 
 
-def classify(error):
+def classify(error, *, connection="database_connection"):
     return {
         "40001": "serialization",
         "40P01": "deadlock",
@@ -49,7 +49,7 @@ def classify(error):
         "57P01": "database_shutdown",
         "57P03": "database_starting",
         "53300": "connection_limit",
-    }.get(error.sqlstate, "database_error" if error.sqlstate else "database_connection")
+    }.get(error.sqlstate, "database_error" if error.sqlstate else connection)
 
 
 def settings(raw):
@@ -134,6 +134,9 @@ class Session:
         self, write, *, delivery=False, lock=DeliveryLock.CONCURRENT, lock_deadline=None
     ):
         waiting = checking = False
+        # These stages describe the last operation attempted. A lost COMMIT
+        # reply says nothing about which copies of a receipt survived.
+        stage = "connection_prewrite"
         try:
             conn = self.connect()
             with conn.transaction():
@@ -165,7 +168,9 @@ class Session:
                     checking = delivery and write
                     self.pair.guard(conn)
                     checking = False
+                stage = "connection_write"
                 yield self
+                stage = "connection_commit"
         except (
             self.driver.errors.SerializationFailure,
             self.driver.errors.DeadlockDetected,
@@ -182,6 +187,8 @@ class Session:
                 ):
                     raise DeliveryLockTimeout("delivery_lock_timeout") from None
             self.close()
+            if self.pair and delivery and write:
+                raise StoreFault(classify(error, connection=stage)) from None
             raise StoreFault(classify(error)) from None
         except InvalidStore as error:
             # Only a rollback from the guard before yield can safely wait.
@@ -204,7 +211,7 @@ class Session:
             # A previous confirmation in this group can invalidate both
             # connections. Never reconnect between commit and verification.
             if self.conn is None or self.conn.closed:
-                raise StoreFault("database_connection")
+                raise StoreFault("connection_verify")
             try:
                 if deadline is not None:
                     return self.pair.confirm_group(
@@ -213,7 +220,9 @@ class Session:
                 self.pair.confirm(self.conn, token, digest, response)
             except self.driver.Error as error:
                 self.close()
-                raise StoreFault(classify(error)) from None
+                raise StoreFault(
+                    classify(error, connection="connection_verify")
+                ) from None
             except InvalidStore:
                 self.close()
                 raise
