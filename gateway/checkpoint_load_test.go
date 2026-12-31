@@ -707,6 +707,15 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 		result["source_window"] = map[string]int64{"limit": int64(w.limit), "peak": int64(feedPeak), "waits": int64(stalls), "longest_wait_ms": longest.Milliseconds()}
 	}
 	if os.Getenv("LOAD_TIMINGS") == "1" {
+		var missing int
+		for _, src := range sources {
+			n, err := src.auditProducer()
+			if err != nil {
+				t.Errorf("source %d: %v", src.peer, err)
+			}
+			missing += n
+		}
+		result["producer_rows_without_timing"] = missing
 		phases := phaseSummary(t, senders, start, p.seconds)
 		result["receipt_checkpoint"] = sources[0].fold
 		result["checkpoint_stream"] = sources[0].events != nil

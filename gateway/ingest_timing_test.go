@@ -61,6 +61,58 @@ func TestProducerWindowsCountOnlyCompleteGroups(t *testing.T) {
 
 type producerSamples []ingestSample
 
+// A source with the same limit at both ends waits for the receipt before
+// handing off another line. Even out-of-order replies cannot make the
+// journal fuller than the suffix beyond the last verified receipt.
+func (src *checkpointTrace) auditProducer() (int, error) {
+	missing, refused := src.rows, false
+	for _, sample := range src.writes {
+		refused = refused || sample.Refusals != 0
+		missing -= sample.Rows
+	}
+	// Each killed process can have one commit between sync and reporting.
+	// A producer that timed out loses its trace and already fails the trial.
+	if missing < 0 || (src.timeouts == 0 && missing > src.restarts*min(src.window, groupSize)) {
+		return max(0, missing), errors.New("producer timing coverage disagrees with retained input")
+	}
+	if src.feed != nil && src.feed.limit == src.window && refused {
+		return missing, errors.New("journal refused work within the upstream limit")
+	}
+	return missing, nil
+}
+
+func TestProducerAuditDistinguishesSourceAndJournalLimits(t *testing.T) {
+	src := &checkpointTrace{rows: 8, window: 4, feed: &feedWindow{limit: 4}}
+	src.writes = producerSamples{{Rows: 4}, {Rows: 4, Refusals: 1}}
+	if _, err := src.auditProducer(); err == nil {
+		t.Fatal("a matched window should stop before sending a full journal more work")
+	}
+	src.feed.limit = 5
+	missing, err := src.auditProducer()
+	check(t, err)
+	if missing != 0 {
+		t.Fatal("reported missing rows for a complete trace")
+	}
+	src.writes = src.writes[:1]
+	if _, err := src.auditProducer(); err == nil {
+		t.Fatal("unexplained missing rows")
+	}
+	src.restarts = 1
+	missing, err = src.auditProducer()
+	check(t, err)
+	if missing != 4 {
+		t.Fatal("lost track of the interrupted batch")
+	}
+	src.rows++
+	if _, err := src.auditProducer(); err == nil {
+		t.Fatal("allowed an interruption to hide more than one group")
+	}
+	src.rows = 3
+	if _, err := src.auditProducer(); err == nil {
+		t.Fatal("counted more than the retained input")
+	}
+}
+
 // Each process gets its own buffer. A killed producer can lose the last
 // diagnostic even if the journal already contains its complete commit.
 func (s *producerSamples) add(raw []byte) error {
