@@ -157,13 +157,17 @@ class Session:
             self.close()
             raise
 
-    def confirm(self, token, digest, response):
+    def confirm(self, token, digest, response, *, deadline=None):
         if self.pair:
             # A previous confirmation in this group can invalidate both
             # connections. Never reconnect between commit and verification.
             if self.conn is None or self.conn.closed:
                 raise StoreFault("database_connection")
             try:
+                if deadline is not None:
+                    return self.pair.confirm_group(
+                        self.conn, token, digest, response, deadline
+                    )
                 self.pair.confirm(self.conn, token, digest, response)
             except self.driver.Error as error:
                 self.close()
@@ -171,6 +175,7 @@ class Session:
             except InvalidStore:
                 self.close()
                 raise
+        return False
 
     def execute(self, sql, args=()):
         # Only internal SQL literals use positional SQLite placeholders.

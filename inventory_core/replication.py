@@ -4,6 +4,7 @@ import ipaddress
 import os
 import re
 import stat
+import time
 from pathlib import Path
 
 from .storage import InvalidStore, StoreFault
@@ -140,6 +141,28 @@ class Pair:
             ).fetchone()
             if status != (True,):
                 raise StoreFault(cause)
+
+    def confirm_group(self, primary, token, digest, response, deadline):
+        # Replay can pause between COMMIT and the first receipt check.
+        # Re-read both guarded rows on the original connections. Never
+        # repeat the transaction or accept a missing or mismatched row.
+        delay = 0.05
+        waited = False
+        while True:
+            try:
+                self.confirm(primary, token, digest, response)
+                return waited
+            except StoreFault as fault:
+                if (
+                    fault.cause != "standby_guard"
+                    or time.monotonic() + delay >= deadline
+                ):
+                    raise
+                time.sleep(delay)
+                if time.monotonic() >= deadline:
+                    raise
+                waited = True
+                delay = min(delay * 2, 0.5)
 
     def confirm(self, primary, token, digest, response):
         # A canceled replication wait can leave a delivery on the writer alone.

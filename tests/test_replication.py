@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import replace
@@ -14,7 +15,14 @@ from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
 from inventory_core.postgres import DeliveryLock, Session
-from inventory_core.receiver import Unavailable, admin, handle, receive, stream_reviews
+from inventory_core.receiver import (
+    Prepared,
+    Unavailable,
+    admin,
+    handle,
+    receive,
+    stream_reviews,
+)
 from inventory_core.replication import Pair, validate
 from inventory_core.storage import InvalidStore, StoreFault
 from tests.cases import ident, review
@@ -57,6 +65,70 @@ class ReceiptChecks(TestCase):
             self.confirm("digest", 409)
         with self.assertRaises(InvalidStore):
             self.confirm("changed", 200)
+
+    def test_only_a_standby_guard_can_delay_confirmation(self):
+        for cause in ("database_connection", "primary_guard", "replica_mismatch"):
+            with (
+                self.subTest(cause=cause),
+                patch.object(
+                    self.pair, "confirm", side_effect=StoreFault(cause)
+                ) as read,
+                patch("inventory_core.replication.time") as clock,
+            ):
+                clock.monotonic.return_value = 0.0
+                with self.assertRaises(StoreFault) as caught:
+                    self.pair.confirm_group(self.primary, "token", "digest", {}, 7.5)
+                self.assertEqual(caught.exception.cause, cause)
+                read.assert_called_once()
+                clock.sleep.assert_not_called()
+
+    def test_standby_wait_does_not_reset_or_retry_past_deadline(self):
+        self.standby.return_value = (False,) + (None,) * 6
+        with patch("inventory_core.replication.time") as clock:
+            clock.monotonic.side_effect = [1.0, 9.0]
+            with self.assertRaises(StoreFault) as caught:
+                self.pair.confirm_group(self.primary, "token", "digest", {}, 7.5)
+            self.assertEqual(caught.exception.cause, "standby_guard")
+            self.standby.assert_called_once()
+            clock.sleep.assert_called_once()
+            clock.monotonic.side_effect = [8.0]
+            with self.assertRaises(StoreFault):
+                self.pair.confirm_group(self.primary, "other", "digest", {}, 7.5)
+            clock.sleep.assert_called_once()
+
+    def test_standby_recovery_rereads_both_complete_delivery_rows(self):
+        self.standby.side_effect = [(False,) + (None,) * 6, self.row]
+        self.primary.execute.return_value.fetchone.side_effect = [
+            self.row,
+            (*self.row[:-1], "changed"),
+        ]
+        with patch("inventory_core.replication.time") as clock:
+            clock.monotonic.return_value = 1.0
+            with self.assertRaises(StoreFault) as caught:
+                self.pair.confirm_group(self.primary, "token", "digest", {}, 7.5)
+            self.assertEqual(caught.exception.cause, "replica_mismatch")
+            self.assertEqual(self.primary.execute.call_count, 2)
+            self.assertEqual(self.pair.replica.execute.call_count, 2)
+
+    def test_recheck_grant_and_configuration_after_a_wait(self):
+        prepared = Prepared(PIN, PARTNER, (), b"", "token", "digest", False, None)
+        session = Mock(config={"primary": "alpha"})
+        session.confirm.return_value = True
+        grant = (PARTNER, ())
+        for endpoint, current in (
+            (session.config, ("changed", ())),
+            ({"primary": "bravo"}, grant),
+        ):
+            with (
+                self.subTest(endpoint=endpoint),
+                patch(
+                    "inventory_core.receiver.database_config",
+                    side_effect=[session.config, endpoint],
+                ),
+                patch("inventory_core.receiver.policy", side_effect=[grant, current]),
+                self.assertRaises(Unavailable),
+            ):
+                prepared.confirm(None, session, {"status": 201}, deadline=7.5)
 
     def test_guard_failure_takes_precedence_over_missing_row(self):
         self.standby.return_value = (False,) + (None,) * 6
@@ -966,6 +1038,60 @@ class Streaming(TestCase):
         admin(root, "init")
 
         return root, body, reg, path, cfg
+
+    def test_paused_replay_after_group_commit_rechecks_on_the_same_pair(self):
+        with temporary_cluster() as lab:
+            root, body, reg, _, cfg = self.reviewer(lab)
+            source = bytearray([2])
+            for message in (MESSAGE, ident(912)):
+                provision(root / "registers" / PARTNER / (message + ".json"), reg)
+                frame = f"{PIN} {message}\n".encode() + body
+                source += len(frame).to_bytes(4, "big") + frame
+            with closing(Session(cfg)) as worker, ThreadPoolExecutor(1) as pool:
+                original = worker.pair.confirm
+                checks = []
+                observed = threading.Event()
+                output = io.BytesIO()
+
+                def pause_once(*args, **kwargs):
+                    if not checks:
+                        lab.pause()
+                    checks.append((worker.conn, worker.pair.replica))
+                    try:
+                        return original(*args, **kwargs)
+                    except StoreFault as fault:
+                        self.assertEqual(fault.cause, "standby_guard")
+                        observed.set()
+                        raise
+
+                with (
+                    patch.object(worker.pair, "confirm", side_effect=pause_once),
+                    patch.object(worker, "execute", wraps=worker.execute) as execute,
+                ):
+                    future = pool.submit(
+                        stream_reviews,
+                        root,
+                        io.BytesIO(source),
+                        output,
+                        session=worker,
+                        grouped=True,
+                    )
+                    try:
+                        self.assertTrue(observed.wait(10))
+                        self.assertEqual(output.getvalue(), b"")
+                    finally:
+                        lab.resume()
+                    self.assertEqual(future.result(8), 0)
+                rows = [json.loads(line) for line in output.getvalue().splitlines()]
+                self.assertEqual([row["status"] for row in rows], [201, 201])
+                self.assertGreaterEqual(len(checks), 3)
+                self.assertTrue(all(pair == checks[0] for pair in checks))
+                writes = sum(
+                    "INSERT INTO deliveries" in call.args[0]
+                    for call in execute.call_args_list
+                )
+                self.assertEqual(writes, 2)
+                self.assertEqual(lab.compare(), 2)
 
     def test_group_retries_and_verifies_every_replica_receipt(self):
         with temporary_cluster() as lab:

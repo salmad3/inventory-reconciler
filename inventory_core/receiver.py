@@ -39,6 +39,7 @@ from .storage import InvalidStore, StoreFault, private_connection, private_db
 from .values import MAX_BYTES, Invalid, canonical, decode, obj, require, uid
 
 MAX_BODY = MAX_BYTES
+RETRY_BUDGET = 7.5
 PIN = re.compile(r"[a-f0-9]{64}")
 
 
@@ -219,14 +220,18 @@ class Prepared:
     ordered: bool
     pending: Pending | None
 
-    def confirm(self, root, session, response):
-        if session is not None and session.pair is not None:
+    def confirm(self, root, session, response, deadline=None):
+        def check_grant():
             if database_config(root) != session.config or policy(root, self.pin) != (
                 self.partner,
                 self.grant,
             ):
                 raise Unavailable
-            session.confirm(self.token, self.digest, response)
+
+        if session is not None and session.pair is not None:
+            check_grant()
+            if session.confirm(self.token, self.digest, response, deadline=deadline):
+                check_grant()
         return response
 
     def write(self, root, db):
@@ -382,7 +387,7 @@ def _commit(root, reviews, session, began, *, grouped=False, persist_journal=Fal
             if (
                 session is None
                 or lock_retries == 0
-                or time.monotonic() + interval > began + 7.5
+                or time.monotonic() + interval > began + RETRY_BUDGET
             ):
                 raise
             lock_retries -= 1
@@ -557,7 +562,11 @@ def _deliver_group(root, frames, reserve, session, *, persist_journal):
         if response["status"] == 403:
             answers[i] = response
         else:
-            answers[i] = _decision(review.confirm, root, session, response)
+            # Share the original lock retry cutoff across the entire group.
+            # The gateway still enforces its independent worker deadline.
+            answers[i] = _decision(
+                review.confirm, root, session, response, began + RETRY_BUDGET
+            )
     return answers, fresh[0]
 
 
