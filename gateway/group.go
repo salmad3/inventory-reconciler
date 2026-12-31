@@ -393,18 +393,24 @@ func (b *outbox) groupGet(id string, retry bool) (entry, error) {
 }
 
 func (b *outbox) finishGroup(results []outcome) error {
-	_, _, err := b.commitOutcomes(results)
+	_, err := b.commitOutcomes(results)
 	return err
+}
+
+type receiptCommit struct {
+	page    checkpointPageResult
+	more    bool
+	retryAt int64
 }
 
 // Read the remaining work in the same transaction that frees capacity.
 // It is a hint to rescan, never permission to send an unchecked entry.
-func (b *outbox) commitOutcomes(results []outcome) (bool, checkpointPageResult, error) {
-	var page checkpointPageResult
+func (b *outbox) commitOutcomes(results []outcome) (receiptCommit, error) {
+	var saved receiptCommit
 	if len(results) == 0 || len(results) > groupSize {
-		return false, page, errBox
+		return receiptCommit{}, errBox
 	}
-	var more bool
+
 	err := b.groupTx(true, func(j journal) error {
 		var confirmed bool
 		for _, r := range results {
@@ -419,22 +425,25 @@ func (b *outbox) commitOutcomes(results []outcome) (bool, checkpointPageResult, 
 				return err
 			}
 			confirmed = confirmed || e.State == "confirmed"
+			// A failed POST always ends the batch. Only its committed
+			// deadline can be used to plan a second attempt.
+			saved.retryAt = e.Next
 		}
 		if confirmed && b.receiptCheckpoint {
 			var err error
-			page, err = j.advancePage()
+			saved.page, err = j.advancePage()
 			if err != nil {
 				return err
 			}
 		}
 		key, _ := j.pending.Cursor().First()
-		more = key != nil
+		saved.more = key != nil
 		return nil
 	})
 	if err != nil {
-		return false, checkpointPageResult{}, err
+		return receiptCommit{}, err
 	}
-	return more, page, nil
+	return saved, nil
 }
 
 func (b *outbox) pendingIDs() ([]string, error) {

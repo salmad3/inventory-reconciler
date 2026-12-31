@@ -168,20 +168,41 @@ func (d *consumer) routeDelay(r attempt) time.Duration {
 // A watch can revisit a small number of refused IDs after a validated
 // reply. Keep only keys, never bodies. Read the saved attempt and deadline
 // again before retrying. One-shot drains never revisit an ID.
-type refusedBatch struct {
-	ids      []string
-	oldest   int64
-	earliest int64
+type refusedKey struct {
+	id            string
+	created, next int64
 }
 
+type refusedBatch []refusedKey
+
 func (r *refusedBatch) remember(e entry) {
-	if len(r.ids) == 0 || e.Next < r.earliest {
-		r.earliest = e.Next
+	*r = append(*r, refusedKey{e.ID, e.Created, e.Next})
+}
+
+func (r refusedBatch) due(now int64) bool {
+	for _, k := range r {
+		if k.next <= now {
+			return true
+		}
 	}
-	r.ids = append(r.ids, e.ID)
-	if r.oldest == 0 || e.Created < r.oldest {
-		r.oldest = e.Created
+	return false
+}
+
+// One healthy reply can release several keys with different deadlines.
+// Keep later keys eligible for the rest of this scan. A fresh read still
+// decides whether each individual send is allowed.
+func (r *refusedBatch) takeDue(now int64) []string {
+	var ids []string
+	later := (*r)[:0]
+	for _, k := range *r {
+		if k.next <= now {
+			ids = append(ids, k.id)
+		} else {
+			later = append(later, k)
+		}
 	}
+	*r = later
+	return ids
 }
 
 const handshakeBackoff = 4 // 3.2 to 6.4 seconds per ID. Route pacing still applies.
@@ -250,6 +271,7 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 		threshold = defaultFlushAfter
 	}
 	var results []outcome
+	var savedRetry int64
 	flush := func() error {
 		if len(results) == 0 {
 			return nil
@@ -261,12 +283,14 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 			defer d.observe("persist", began)
 			return d.box.finish(batch[0].before, batch[0].result)
 		}
-		more, page, err := d.box.commitOutcomes(batch)
+		commit, err := d.box.commitOutcomes(batch)
 		d.observe("persist", began)
 		if err != nil {
 			return err
 		}
-		p.refilled = watch && more
+		p.refilled = watch && commit.more
+		savedRetry = commit.retryAt
+		page := commit.page
 		if d.checkpoints != nil && page.Confirmed > page.After {
 			return d.publish(ctx, page)
 		}
@@ -303,7 +327,7 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 				p.Held++
 				continue
 			}
-			canRevisit := watch && d.box.grouped && !retrying && len(refused.ids) < groupSize*2
+			canRevisit := watch && d.box.grouped && !retrying && len(refused) < groupSize*2
 			if d.transport == nil || time.Now().UnixMilli() < e.Next {
 				// A restart can land just before a saved retry becomes due.
 				// Keep sending eligible lines while the deadline runs down.
@@ -377,6 +401,7 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 				p.Sent++
 			case r.retry:
 				if canRevisit {
+					e.Next = savedRetry
 					refused.remember(e)
 				} else {
 					p.pending(e)
@@ -392,8 +417,8 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 			// One missing receipt can stall an entire source. Revisit it
 			// after a verified reply, subject to its saved retry deadline.
 			// A watch without checkpoints still waits for multiple refusals.
-			revisit := len(refused.ids) > 1 || (d.box.receiptCheckpoint && len(refused.ids) == 1)
-			if healthy && revisit && index+1 < len(rows) && time.Now().UnixMilli() >= refused.earliest {
+			revisit := len(refused) > 1 || (d.box.receiptCheckpoint && len(refused) == 1)
+			if !retrying && healthy && revisit && index+1 < len(rows) && refused.due(time.Now().UnixMilli()) {
 				current.ids = snapshot[index+1:]
 				current.prefix = append(rows[index+1:], current.prefix...)
 				break
@@ -402,16 +427,12 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 		if err := flush(); err != nil {
 			return p, err
 		}
-		if healthy && len(refused.ids) > 0 && time.Now().UnixMilli() >= refused.earliest {
-			recovery = pendingView{ids: refused.ids}
-			refused = refusedBatch{}
+		if healthy && len(recovery.ids) == 0 && len(refused) > 0 {
+			recovery = pendingView{ids: refused.takeDue(time.Now().UnixMilli())}
 		}
 	}
-	if len(refused.ids) > 0 {
-		p.Pending += len(refused.ids)
-		if p.Oldest == 0 || refused.oldest < p.Oldest {
-			p.Oldest = refused.oldest
-		}
+	for _, k := range refused {
+		p.pending(entry{Created: k.created})
 	}
 	return p, nil
 }

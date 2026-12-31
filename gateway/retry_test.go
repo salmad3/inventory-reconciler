@@ -712,3 +712,71 @@ func TestCheckpointWatchReopensWhenAGapBecomesDue(t *testing.T) {
 		expectCursor(t, b, input, 4)
 	})
 }
+
+func TestCheckpointWatchRetainsBackoffUntilLaterHealthyReply(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := sourceBox(t, 8)
+		check(t, b.enableReceiptCheckpoint())
+		input := sourceLines(t, 1, 2, 3, 4, 5)
+		check(t, feed(t, b, input, io.Discard))
+		for range 4 {
+			e, err := b.get(uuid(1), false)
+			check(t, err)
+			check(t, b.finish(e, attempt{code: 503, err: errReply, retry: true, wait: time.Second}))
+			e, err = b.get(uuid(1), false)
+			check(t, err)
+			time.Sleep(time.Until(time.UnixMilli(e.Next)))
+		}
+		d := consumer{box: b, target: "https://receiver.invalid" + path, interval: 125 * time.Millisecond}
+		var ids []string
+		var due time.Time
+		d.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+			id := req.Header.Get("Idempotency-Key")
+			ids = append(ids, id)
+			if len(ids) == 1 {
+				res := reply(503, "")
+				res.Header.Set("Retry-After", "1")
+				return res, nil
+			}
+			if len(ids) == 2 {
+				e, err := b.get(uuid(1), false)
+				check(t, err)
+				due = time.UnixMilli(e.Next)
+				if !time.Now().Before(due) {
+					t.Fatal("test needs an outstanding per-ID deadline")
+				}
+			}
+			if len(ids) == 3 {
+				time.Sleep(time.Until(due))
+			}
+			if id == uuid(1) && time.Now().Before(due) {
+				t.Fatal("retried too early")
+			}
+			raw, err := json.Marshal(acknowledgment{id, fingerprint([]byte("original"))})
+			check(t, err)
+			return reply(201, string(raw)), nil
+		})
+		p, err := d.pass(t.Context(), true)
+		check(t, err)
+		if p.Sent != 5 || p.Pending != 0 || !slices.Equal(ids, []string{uuid(1), uuid(2), uuid(3), uuid(1), uuid(4), uuid(5)}) {
+			t.Fatal("dropped a due retry after the first healthy reply", p, ids)
+		}
+		expectCursor(t, b, input, 5)
+	})
+}
+
+func TestRefusedBatchSelectsDueKeysIndependently(t *testing.T) {
+	var r refusedBatch
+	for i, n := range []int64{50, 10, 20, 10, 40} {
+		r.remember(entry{ID: uuid(i + 1), Next: n, Created: 1})
+	}
+	if r.due(9) || !r.due(10) || !slices.Equal(r.takeDue(10), []string{uuid(2), uuid(4)}) {
+		t.Fatal("mixed retry deadlines")
+	}
+	if r.due(11) || !slices.Equal(r.takeDue(40), []string{uuid(3), uuid(5)}) {
+		t.Fatal("discarded a later key")
+	}
+	if !slices.Equal(r.takeDue(55), []string{uuid(1)}) || len(r) > 0 {
+		t.Fatal("lost or repeated a key")
+	}
+}
