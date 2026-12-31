@@ -162,6 +162,8 @@ Eight consecutive verified replies within 125 ms each can restore one slot. Chan
 
 If a worker reports a database connection failure, startup, shutdown or a failed primary or standby check, the [gateway](storage_gate.go) pauses new submissions. One admitted request at a time runs the read-only startup check without sending the review body. The first check can run after 150 ms. Further failures increase the interval to 300, 600 and finally 750 ms. A successful check lets one review through. Only a verified receipt restores normal concurrency.
 
+On a replicated store, a read-only readiness check can retry once if the database connection fails or the database is still starting. The worker waits 150 ms and checks that the configured pair is unchanged. This applies to preflight, warmup and recovery probes. A failed role or replication check ends the attempt.
+
 Waiting requests keep their slots. The gateway allows 3.5 seconds for storage recovery by default, measured from the start of admission. Set `-storage-wait` to a positive duration up to nine seconds. Admission, recovery and delivery share a 13-second deadline. A request that spends nine seconds waiting has at most four seconds left for the worker.
 
 With grouped writes, the gateway checks for a storage failure again as each group leaves the queue. If an earlier group reported an outage, the gateway can wait once, check the grant again and dispatch the unsent review. The gateway can also repeat a failed read-only standby check once. Both paths keep the original admission slot and deadline. A request that already waited gets no second wait. The sender handles connection failures and uncertain writes by retrying with the same ID and bytes.
@@ -184,7 +186,14 @@ A `queue_timeout` means the request expired before dispatch. A `worker_timeout` 
 
 The receiver validates each submission separately, then looks up eligible delivery IDs in one read snapshot. It releases that snapshot before opening registers or waiting for a writer. Invalid requests and existing receipts stay outside the write transaction. It rechecks each grant before writing and commits the remaining reviews together. A rollback leaves every new review in that transaction unconfirmed. On a synchronous pair, the worker verifies each committed receipt against the standby before returning it.
 
-A slow review can delay a replay behind it. A disconnect after dispatch can leave a committed review without a reply. Retry with the original ID and bytes. Keep separate trust domains on separate services and stores.
+If the PostgreSQL standby fails its readiness check, the next step depends on when replay paused.
+
+- **Before the first write**, the worker waits only after PostgreSQL rolls back and releases the delivery lock. A fresh transaction checks the roles, grant and delivery ID again.
+- **After commit**, the worker reads the receipt again on both original connections. Each read checks the database role and replication state. After a wait the worker rechecks the grant and database configuration before releasing the receipt.
+
+Both paths share a retry cutoff 7.5 seconds after group processing starts. The nine-second worker deadline still applies.
+
+The review stays unconfirmed if a row is missing, the rows differ or a connection breaks. The worker never repeats the write during verification. Retry with the original ID and bytes. Keep separate trust domains on separate services and stores.
 
 ## Submit once and inspect
 
@@ -270,7 +279,9 @@ Treat `-rate` as a ceiling per consumer. Allow for retries when comparing the co
 
 Omit `-watch` for one pass through the directory. A single pass returns a nonzero status if it sees outstanding or held work. A grouped watcher scans again immediately if it clears a full batch or sees more entries when it saves the last receipt. The next send still respects the rate limit. When the queue empties, the watcher polls every 40 ms for one second, then returns to 250 ms. Pending or held work restores the slower cadence. File queues always use 250 ms. A one-shot drain attempts each eligible ID once. A transport failure or transient response saves a jittered retry time on disk and slows the route. Delays start at 200 ms and grow to under 52 seconds. An interrupted send can reach the receiver before the queue records its reply. After restart the receiver returns the original receipt for matching bytes.
 
-A grouped watcher remembers up to 16 IDs after transient HTTP responses or interrupted sends. If several IDs are waiting, the first validated reply lets the watcher revisit them before it resumes the current batch. A single refused ID waits for a batch to end with a validated reply. The watcher reads each entry again and retries it at most once more in that pass. A future deadline, a held entry or an existing confirmation still prevents another send. See [route pacing](recovery.md#route-around-a-gateway-outage) for the separate queue-wide pause.
+A grouped watcher remembers up to 16 IDs after transient responses or interrupted sends. A verified reply lets it revisit several refused IDs before finishing the batch. With one refusal it normally waits for the end of the batch. Each retry requires a fresh journal read. The watcher respects the saved deadline and [route pause](recovery.md#route-around-a-gateway-outage) and retries an ID at most once per pass.
+
+With [`-advance`](#resume-a-retained-source), the consumer starts each scan with pending entries from the next eight source lines after the checkpoint. A random message ID can otherwise sort behind much newer work. One gap can block the producer, so a watcher in this mode revisits even a single eligible ID after a verified reply. After a restart, it can send later lines while a saved retry deadline runs down. The checkpoint still stops at the first missing receipt.
 
 ```sh
 private/gateway outbox status -dir "$queue"

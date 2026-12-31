@@ -141,9 +141,23 @@ The driver uses a monotonic clock for arrivals and observations. It reads the wa
 
 With `LOAD_MAX_AHEAD`, compare `source_window.peak` (the largest lead for one source) with `limit`. The report sums `waits` across sources and gives the longest individual wait in `longest_wait_ms`. Check `enqueue_backlog` too. Reviews waiting in the input files still count toward [confirmation latency](results.md#competing-writers-and-source-limits).
 
+Use `source_5s` with `LOAD_TIMINGS=1` to locate a growing queue. Each interval counts arrivals due, lines offered to the producer, verified replies and confirmations observed at the checkpoint. The first interval starts at second zero. A completion at exactly five seconds falls in the next interval. The report continues through the final drain.
+
+| At the end of the interval | Reviews still waiting |
+| --- | --- |
+| `unreached` | The driver is still working through earlier lines. |
+| `waiting_for_credit` | The driver has reached the line and needs a checkpoint to free space. |
+| `reading` | The line fits, but the driver has yet to start writing it to the pipe. |
+| `awaiting_reply` | The driver started the handoff and the sender has yet to verify a reply. |
+| `awaiting_checkpoint` | The sender verified the reply and the observer still needs a consecutive receipt through this line. |
+
+The five counts sum to all arrivals due so far minus all observed confirmations. Compare `oldest_source_ms`, the age of the oldest line still before the pipe, with the queue depth. A full window can leave many lines upstream while only one line per source waits directly for space.
+
 Each backlog includes `floor_p99_ms`, the [lower bound](../tail_test.go) on its p99 given the peak number waiting and the arrival rate. If the enqueue floor alone exceeds the confirmation target, the run has already missed it. Later retries can recover receipts but cannot erase that wait.
 
 If `before_journal_mean_ms` dominates and `enqueue_backlog` keeps growing, check the [retained inputs and storage placement](results.md#checkpoint-writes-and-cutover-recovery). Keep the original arrival clock running. Move competing writers off the device or reduce concurrent producers, then repeat at the same arrival rate before increasing queue capacity.
+
+The driver fails the trial if a gateway exits during startup or takes more than five seconds to listen. It waits up to 18 seconds per start to finish the receipt audit. If preflight reports a connection failure, database startup, statement cancellation or lock timeout, the driver can launch one fresh process. The original failure still counts. Scheduled arrivals continue throughout.
 
 For the long runs, each sample must cover every review older than five seconds for 15 consecutive seconds after service returns. The final 15 samples must also pass. `caught_up_s` gives the end of the first qualifying interval, or zero on failure. The short smoke test checks correctness only.
 

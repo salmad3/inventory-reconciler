@@ -15,6 +15,34 @@ In separate tests of the [shutdown audit](README.md#after-a-drain-timeout), a lo
 | SQLite | 270 | 292 | 5 | 1 | 86 |
 | PostgreSQL | 266 | 290 | 3 | 3 | 88 |
 
+## Backpressure during restarts
+
+Check the [source backlog](README.md#reading-the-checkpoint-report) before raising the sender limit. At second 220 of the first repeat below, the sudden route had 1,212 outstanding reviews. The driver had yet to reach 1,004 lines. Another 16 waited for checkpoint space, 165 for a reply and 27 for a checkpoint. All 16 sources had reached their 12-line limit.
+
+For the slowest 1% on that route, the driver reached each line an average of 20.15 s late. Each line then waited 0.62 s for space. The final HTTP attempt averaged 148 ms. One blocked line can delay every later line in the file.
+
+The [sender](../drain.go) checks the next eight lines beyond the checkpoint first. The load driver assigns message IDs in order. [Separate tests](../retry_test.go) shuffle IDs and restart the sender with a pending retry.
+
+The [four workloads](#source-backlog-during-failover) shared one SSD at 48 scheduled reviews per second per receiver. PostgreSQL used the [streamed settings](#checkpoint-delivery-under-load) with transaction logs on native APFS. Both SQLite controls used the same sender limits, streamed checkpoints and write-ahead logging. Times measure PostgreSQL p99 from scheduled arrival to observed confirmation. The last two columns count attempts across both routes.
+
+| Trial | Planned | Sudden | Planned 503 | Sudden 503 | HTTP 429 | No status |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before the standby changes | 35.13 s | 37.32 s | 0 | 4 | 46 | 308 |
+| Check again after commit | 18.65 s | 24.73 s | 0 | 8 | 46 | 300 |
+| With startup retry | 20.46 s | 21.94 s | 6 | 5 | 29 | 300 |
+| Both standby checks, first repeat | 21.07 s | 26.08 s | 0 | 4 | 6 | 302 |
+| Both standby checks, second repeat | 19.36 s | 21.86 s | 0 | 12 | 45 | 304 |
+
+Both repeats met the [recovery target](README.md#reading-the-checkpoint-report). Each verified 43,200 receipts and both replicas. All 16 HTTP 503s in the repeats came from database connections that broke during sudden isolation. The next attempts returned nine new receipts, five existing receipts and two HTTP 429s. Keep the original ID and bytes until the sender saves a receipt.
+
+The sudden route confirmed 40.23 and 46.63 reviews per second during seconds 115–180, below the arrival rate of 48. During seconds 220–260, after competing writes stopped, it confirmed 77.70 and 74.35 per second. The competing writers completed 2,376 and 2,533 transactions. These trials cannot establish a consistent improvement over the [earlier 26.15 s run](#checkpoint-delivery-under-load).
+
+The six 503s on the planned route occurred during a pause in standby replay. An earlier trial with SQLite rollback journals also recorded eight 503s during a pause. [PostgreSQL tests](../../tests/test_replication.py) reproduced failures on either side of a commit. Before writing, the receiver can wait after rollback releases the lock. After commit, it [reads both copies of the receipt again](../README.md#commit-waiting-reviews-together) on the original connections.
+
+Three earlier trials ended before either PostgreSQL audit could finish. In each trial both gateways due to restart at second 216 failed to start. The last pair failed preflight. The cause remains unknown.
+
+In a separate trial, PostgreSQL wrote its logs to dedicated disk images on the same SSD. Mean log sync time on the sudden route reached 182.59 ms during seconds 115–180. Planned and sudden p99 reached 92.83 s and 91.97 s. Both receivers missed the recovery target and verified all receipts after arrivals stopped.
+
 ## Checkpoint delivery under load
 
 If senders fall behind during a partition, try the [receipt stream](../README.md#receipt-stream) with the usual split between gateways. In the [earlier 40.80 s run](#source-backlog-during-failover), the driver reached the slowest 1% of reviews an average of 33.06 s late. With streaming, the driver can offer the next line as soon as it sees a durable checkpoint.
