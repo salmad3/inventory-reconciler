@@ -624,6 +624,14 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 			if (d.lab.planned && d.lab.partitionChecks["wal_drained"] != 1) || (!d.lab.planned && d.lab.partitionChecks["wal_drained"] != 0) {
 				t.Fatal("unexpected WAL handoff count")
 			}
+			checks := d.lab.partitionChecks
+			if (d.lab.rejoin && checks["rejoin_checks"] != 1) || (!d.lab.rejoin && checks["rejoin_checks"] != 0) {
+				t.Fatal("unexpected replication recovery check")
+			}
+			if checks["rejoin_bytes"] < 0 || checks["wal_rejoined"] < 0 || checks["wal_rejoined"] > 1 ||
+				(checks["rejoin_bytes"] > 0) != (checks["wal_rejoined"] == 1) || (!d.lab.rejoin && checks["wal_rejoined"] != 0) {
+				t.Fatal("unverified replication recovery")
+			}
 			result["planned_handoff"] = d.lab.planned
 			result["drained_watches"] = d.lab.drain
 			result["partition_checks"] = d.lab.partitionChecks

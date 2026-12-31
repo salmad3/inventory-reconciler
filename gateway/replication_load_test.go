@@ -225,6 +225,7 @@ func TestHandlerTimesExcludeInterruptedLogWrites(t *testing.T) {
 type failoverLab struct {
 	planned         bool
 	drain           bool
+	rejoin          bool
 	fenceAfter      time.Time
 	input           io.WriteCloser
 	output          *json.Decoder
@@ -411,6 +412,16 @@ func plannedHandoff(profile, value string) (bool, error) {
 	return true, nil
 }
 
+func rejoinMode(profile string, planned bool, raw string) (bool, error) {
+	if raw == "" || raw == "0" {
+		return false, nil
+	}
+	if raw != "1" || planned || profile != "checkpoint-cutover" {
+		return false, errors.New("LAB_WAL_REJOIN=1 requires an unplanned checkpoint-cutover")
+	}
+	return true, nil
+}
+
 func drainHandoff(planned bool, raw string) (bool, error) {
 	if raw == "" || raw == "0" {
 		return false, nil
@@ -438,11 +449,14 @@ func (l *failoverLab) intervene(t *testing.T, d *service, senders []*loadSender,
 	if l.drain && action == "isolate" {
 		l.intervene(t, d, senders, "drain", start)
 	}
-	if l.drain && action == "fence" {
+	if (l.drain || l.rejoin) && action == "fence" {
 		if l.fenceAfter.IsZero() {
-			t.Fatal("missing planned disconnection")
+			t.Fatal("missing writer disconnection")
 		}
 		check(t, waitUntil(t.Context(), l.fenceAfter))
+		if l.rejoin {
+			l.intervene(t, d, senders, "rejoin", start)
+		}
 	}
 	begin := time.Since(start)
 	if action == "isolate" && l.planned {
@@ -459,10 +473,10 @@ func (l *failoverLab) intervene(t *testing.T, d *service, senders []*loadSender,
 		l.other.stop(t, true)
 	case "second_up":
 		l.other.start(t)
-	case "pause", "resume", "wal_cut", "ack_cut", "heal", "isolate", "handoff":
+	case "pause", "resume", "wal_cut", "ack_cut", "heal", "isolate", "handoff", "rejoin":
 		l.change(t, action)
-		if l.drain && action == "handoff" {
-			// Finishing a current POST must not shorten the isolation.
+		if (l.drain && action == "handoff") || (l.rejoin && action == "isolate") {
+			// Always leave the writer isolated for the full outage.
 			l.fenceAfter = time.Now().Add(6 * time.Second)
 		}
 	case "fence":
@@ -660,5 +674,25 @@ func TestCutoverRequiresAnExplicitHandoff(t *testing.T) {
 	}
 	if _, err := plannedHandoff("checkpoint-cutover", "yes"); err == nil {
 		t.Fatal("invalid handoff flag")
+	}
+}
+
+func TestRejoinOnlyAfterAnAbruptPartition(t *testing.T) {
+	for _, tc := range []struct {
+		profile, flag             string
+		planned, enabled, invalid bool
+	}{
+		{"checkpoint-cutover", "1", false, true, false},
+		{"checkpoint-cutover", "0", true, false, false},
+		{"checkpoint-cutover", "", false, false, false},
+		{"checkpoint-cutover", "1", true, false, true},
+		{"checkpoint-cutover", "auto", false, false, true},
+		{"cutover", "1", false, false, true},
+		{"checkpoint", "1", false, false, true},
+	} {
+		got, err := rejoinMode(tc.profile, tc.planned, tc.flag)
+		if got != tc.enabled || (err != nil) != tc.invalid {
+			t.Fatal(tc, got, err)
+		}
 	}
 }
