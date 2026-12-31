@@ -100,17 +100,19 @@ func validFlushAfter(t time.Duration) bool {
 }
 
 type consumer struct {
-	flushAfter    time.Duration
-	finishCurrent bool
-	timings       *json.Encoder
-	box           *outbox
-	transport     http.RoundTripper
-	target        string
-	interval      time.Duration
-	pace          senderPace
-	next          time.Time
-	lastCode      int
-	failures      int
+	emitCheckpoints bool
+	checkpoints     *json.Encoder
+	flushAfter      time.Duration
+	finishCurrent   bool
+	timings         *json.Encoder
+	box             *outbox
+	transport       http.RoundTripper
+	target          string
+	interval        time.Duration
+	pace            senderPace
+	next            time.Time
+	lastCode        int
+	failures        int
 }
 
 // Retry-After is a lower bound. During a shared outage, rotating to another
@@ -181,6 +183,31 @@ func (d *consumer) send(ctx context.Context, e entry, watch bool) attempt {
 	return r
 }
 
+// Publish only after the transaction and placement checks have succeeded.
+// A restart takes a fresh, synced snapshot even if the last reply was lost.
+// Each continuation releases the journal lock before writing to the pipe.
+func (d *consumer) publish(ctx context.Context, page checkpointPageResult) error {
+	for {
+		if page.Source == "" {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var err error
+			page, err = d.box.advanceCheckpoint()
+			if err != nil {
+				return err
+			}
+		}
+		if err := d.checkpoints.Encode(page); err != nil {
+			return err
+		}
+		if !page.More {
+			return nil
+		}
+		page = checkpointPageResult{}
+	}
+}
+
 func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 	var p progress
 	// Snapshot the names before successful sends remove directory entries.
@@ -203,13 +230,21 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 		}
 		batch := results
 		results = nil
-		defer d.observe("persist", time.Now())
+		began := time.Now()
 		if !d.box.grouped {
+			defer d.observe("persist", began)
 			return d.box.finish(batch[0].before, batch[0].result)
 		}
-		more, err := d.box.commitOutcomes(batch)
+		more, page, err := d.box.commitOutcomes(batch)
+		d.observe("persist", began)
+		if err != nil {
+			return err
+		}
 		p.refilled = watch && more
-		return err
+		if d.checkpoints != nil && page.Confirmed > page.After {
+			return d.publish(ctx, page)
+		}
+		return nil
 	}
 	var refused refusedBatch
 	var recovery pendingView
@@ -386,6 +421,16 @@ func (d *consumer) run(ctx context.Context, watch bool, out io.Writer) error {
 	if current.active != d.box.active || current.binding != d.box.binding || current.grouped != d.box.grouped {
 		return errBound
 	}
+	if d.emitCheckpoints {
+		if !d.box.receiptCheckpoint {
+			return errSource
+		}
+		d.checkpoints = json.NewEncoder(out)
+		defer func() { d.checkpoints = nil }()
+		if err := d.publish(ctx, checkpointPageResult{}); err != nil {
+			return err
+		}
+	}
 	var last progress
 	var clock scanClock
 	first := true
@@ -394,7 +439,7 @@ func (d *consumer) run(ctx context.Context, watch bool, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if first || p != last || p.Sent > 0 {
+		if !d.emitCheckpoints && (first || p != last || p.Sent > 0) {
 			if err = json.NewEncoder(out).Encode(p); err != nil {
 				return err
 			}
@@ -425,7 +470,7 @@ func runOutbox(ctx context.Context, args []string) error {
 	var identity, base, id, file, previous, addresses, source, separate string
 	var rate, startRate, limit, window, ahead int
 	var dwell, capacityWait, flushAfter time.Duration
-	var watch, grouped, timings, advance, finishCurrent bool
+	var watch, grouped, timings, advance, finishCurrent, emitCheckpoints bool
 	if op == "init" || op == "ingest" {
 		fs.Func("source-id", "stable UUID of the retained input stream", func(id string) error {
 			if !validMessage(id) {
@@ -460,6 +505,7 @@ func runOutbox(ctx context.Context, args []string) error {
 			fs.BoolVar(&watch, "watch", false, "continue until stopped")
 			fs.DurationVar(&flushAfter, "flush-after", defaultFlushAfter, "save grouped replies before a further send would exceed this age (1ms to 1s)")
 			fs.BoolVar(&finishCurrent, "finish-current", false, "let the current attempt finish when stopping a watch")
+			fs.BoolVar(&emitCheckpoints, "emit-checkpoints", false, "write durable source checkpoints instead of progress counts (requires -advance)")
 			fs.BoolVar(&advance, "advance", false, "advance the indexed source checkpoint with saved receipts")
 			fs.BoolVar(&timings, "timings", false, "emit private operation timings to stderr")
 		}
@@ -486,6 +532,9 @@ func runOutbox(ctx context.Context, args []string) error {
 	}
 	if op == "drain" && !validFlushAfter(flushAfter) {
 		return errors.New("-flush-after must be between 1ms and 1s")
+	}
+	if emitCheckpoints && !advance {
+		return errors.New("-emit-checkpoints requires -advance")
 	}
 	if finishCurrent && !watch {
 		return errors.New("-finish-current requires -watch")
@@ -534,7 +583,7 @@ func runOutbox(ctx context.Context, args []string) error {
 			return err
 		}
 		defer tr.CloseIdleConnections()
-		d := consumer{box: b, transport: tr, target: target, interval: pace.interval(), pace: pace, finishCurrent: finishCurrent, flushAfter: flushAfter}
+		d := consumer{emitCheckpoints: emitCheckpoints, box: b, transport: tr, target: target, interval: pace.interval(), pace: pace, finishCurrent: finishCurrent, flushAfter: flushAfter}
 		if timings {
 			d.timings = json.NewEncoder(os.Stderr)
 		}

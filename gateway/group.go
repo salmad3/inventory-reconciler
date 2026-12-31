@@ -389,15 +389,16 @@ func (b *outbox) groupGet(id string, retry bool) (entry, error) {
 }
 
 func (b *outbox) finishGroup(results []outcome) error {
-	_, err := b.commitOutcomes(results)
+	_, _, err := b.commitOutcomes(results)
 	return err
 }
 
 // Read the remaining work in the same transaction that frees capacity.
 // It is a hint to rescan, never permission to send an unchecked entry.
-func (b *outbox) commitOutcomes(results []outcome) (bool, error) {
+func (b *outbox) commitOutcomes(results []outcome) (bool, checkpointPageResult, error) {
+	var page checkpointPageResult
 	if len(results) == 0 || len(results) > groupSize {
-		return false, errBox
+		return false, page, errBox
 	}
 	var more bool
 	err := b.groupTx(true, func(j journal) error {
@@ -416,7 +417,9 @@ func (b *outbox) commitOutcomes(results []outcome) (bool, error) {
 			confirmed = confirmed || e.State == "confirmed"
 		}
 		if confirmed && b.receiptCheckpoint {
-			if _, err := j.advancePage(); err != nil {
+			var err error
+			page, err = j.advancePage()
+			if err != nil {
 				return err
 			}
 		}
@@ -424,7 +427,10 @@ func (b *outbox) commitOutcomes(results []outcome) (bool, error) {
 		more = key != nil
 		return nil
 	})
-	return more && err == nil, err
+	if err != nil {
+		return false, checkpointPageResult{}, err
+	}
+	return more, page, nil
 }
 
 func (b *outbox) pendingIDs() ([]string, error) {
