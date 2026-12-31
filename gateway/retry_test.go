@@ -598,3 +598,80 @@ func TestReceiptFlushKeepsUnverifiedWorkPending(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckpointWatchRetriesTheGapBeforeLaterLines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := sourceBox(t, 12)
+		check(t, b.enableReceiptCheckpoint())
+		data := sourceLines(t, 90, 60, 70, 30, 20, 10, 50, 40, 1, 2, 3, 4)
+		check(t, feed(t, b, data, io.Discard))
+		d := consumer{box: b, target: "https://receiver.invalid" + path, interval: 125 * time.Millisecond}
+		var ids []string
+		first := time.Now()
+		d.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+			id := req.Header.Get("Idempotency-Key")
+			ids = append(ids, id)
+			if len(ids) == 1 {
+				r := reply(503, "")
+				r.Header.Set("Retry-After", "1")
+				return r, nil
+			}
+			if len(ids) == 2 {
+				if time.Since(first) < time.Second {
+					t.Fatal("ignored route pause")
+				}
+				time.Sleep(300 * time.Millisecond)
+			}
+			body, err := io.ReadAll(req.Body)
+			check(t, err)
+			if string(body) != "original" {
+				t.Fatal("changed bytes")
+			}
+			raw, err := json.Marshal(acknowledgment{id, fingerprint(body)})
+			check(t, err)
+			return reply(201, string(raw)), nil
+		})
+		p, err := d.pass(t.Context(), true)
+		check(t, err)
+		if p.Sent != 12 || p.Pending != 0 || len(ids) != 13 || !slices.Equal(ids[:4], []string{uuid(90), uuid(60), uuid(90), uuid(70)}) {
+			t.Fatal(p, ids)
+		}
+		expectCursor(t, b, data, 12)
+	})
+}
+
+func TestCheckpointWatchSkipsANotYetDueGap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := sourceBox(t, 4)
+		check(t, b.enableReceiptCheckpoint())
+		data := sourceLines(t, 9, 8, 6, 7)
+		check(t, feed(t, b, data, io.Discard))
+		before, err := b.get(uuid(9), false)
+		check(t, err)
+		check(t, b.finish(before, attempt{code: 503, err: errReply, retry: true, wait: time.Minute}))
+		d := consumer{box: b, target: "https://receiver.invalid" + path}
+		var ids []string
+		d.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+			id := req.Header.Get("Idempotency-Key")
+			ids = append(ids, id)
+			raw, err := json.Marshal(acknowledgment{id, fingerprint([]byte(id))})
+			check(t, err)
+			return reply(201, string(raw)), nil
+		})
+		p, err := d.pass(t.Context(), true)
+		check(t, err)
+		if p.Pending != 1 || p.Sent != 3 || !slices.Equal(ids, []string{uuid(8), uuid(6), uuid(7)}) {
+			t.Fatal(p, ids)
+		}
+		expectCursor(t, b, data, 0)
+		delayed, err := b.get(uuid(9), false)
+		check(t, err)
+		time.Sleep(time.Until(time.UnixMilli(delayed.Next)))
+		p, err = d.pass(t.Context(), true)
+		check(t, err)
+		if p.Pending != 0 || p.Sent != 1 || ids[3] != uuid(9) {
+			t.Fatal(p, ids)
+		}
+		expectCursor(t, b, data, 4)
+	})
+}

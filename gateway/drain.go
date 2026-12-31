@@ -378,11 +378,11 @@ func (d *consumer) pass(ctx context.Context, watch bool) (progress, error) {
 			default:
 				p.Held++
 			}
-			// After several refusals, use the first verified reply to revisit
-			// older work. Another outage later in this group must not postpone
-			// all those keys until the end of a potentially long scan.
-			// This path is only reachable for a prefetched, grouped watch.
-			if healthy && len(refused.ids) > 1 && index+1 < len(rows) {
+			// One missing receipt can stall an entire source. Revisit it
+			// after a verified reply, subject to its saved retry deadline.
+			// A watch without checkpoints still waits for multiple refusals.
+			revisit := len(refused.ids) > 1 || (d.box.receiptCheckpoint && len(refused.ids) == 1)
+			if healthy && revisit && index+1 < len(rows) {
 				current.ids = snapshot[index+1:]
 				current.prefix = append(rows[index+1:], current.prefix...)
 				break

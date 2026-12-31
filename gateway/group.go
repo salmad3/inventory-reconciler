@@ -483,8 +483,7 @@ func (b *outbox) snapshot(prefetch bool) (pendingView, error) {
 	remaining := prefetchBytes
 	view.windowed = prefetch
 	err := b.groupTx(false, func(j journal) error {
-		return j.pending.ForEach(func(key, raw []byte) error {
-			id := string(key)
+		return j.visitPending(prefetch && b.receiptCheckpoint, func(id string, raw []byte) error {
 			if !validMessage(id) || raw == nil {
 				return errBox
 			}
@@ -501,6 +500,40 @@ func (b *outbox) snapshot(prefetch bool) (pendingView, error) {
 		})
 	})
 	return view, err
+}
+
+func (j journal) visitPending(prioritize bool, appendRow func(string, []byte) error) error {
+	// A UUID can sort after thousands of later lines. Give the next
+	// group at the checkpoint first access to the same prefetch budget.
+	// The index only chooses order. It never authorizes a send or a skip.
+	var first map[string]bool
+	if key, _ := j.pending.Cursor().First(); key != nil && prioritize {
+		page, err := j.checkpointStart()
+		if err != nil {
+			return err
+		}
+		first = make(map[string]bool, groupSize)
+		for offset := int64(1); offset <= min(groupSize, page.Lines-page.Confirmed); offset++ {
+			id := string(j.lines.Get(lineKey(page.Confirmed + offset)))
+			if !validMessage(id) || first[id] {
+				return errBox
+			}
+			if raw := j.pending.Get([]byte(id)); raw != nil {
+				if err := appendRow(id, raw); err != nil {
+					return err
+				}
+				first[id] = true
+			} else if j.confirmed.Get([]byte(id)) == nil {
+				return errBox
+			}
+		}
+	}
+	return j.pending.ForEach(func(key, raw []byte) error {
+		if first[string(key)] {
+			return nil
+		}
+		return appendRow(string(key), raw)
+	})
 }
 
 func (v *pendingView) next(b *outbox) ([]entry, error) {

@@ -112,3 +112,18 @@ func TestCheckpointStreamRejectsFailedCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCheckpointWatchRejectsInvalidPriorityIndex(t *testing.T) {
+	for _, target := range []int{1, 5} {
+		b := sourceBox(t, 4)
+		check(t, b.enableReceiptCheckpoint())
+		check(t, feed(t, b, sourceLines(t, 1, 2, 3), io.Discard))
+		// A duplicate or absent key must not turn into a second POST.
+		check(t, b.groupTx(true, func(j journal) error {
+			return j.lines.Put(lineKey(2), []byte(uuid(target)))
+		}))
+		if _, err := b.snapshot(true); !errors.Is(err, errBox) {
+			t.Fatal("accepted corrupt source index", err)
+		}
+	}
+}
