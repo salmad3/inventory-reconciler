@@ -15,6 +15,27 @@ In separate tests of the [shutdown audit](README.md#after-a-drain-timeout), a lo
 | SQLite | 270 | 292 | 5 | 1 | 86 |
 | PostgreSQL | 266 | 290 | 3 | 3 | 88 |
 
+## Sudden isolation
+
+For a planned cutover, [drain the senders](README.md#recovery-during-sustained-arrivals) before disconnecting the writer. Across four trials the planned handoffs returned no 503s. All 24 on the sudden route fell in the five-second interval containing the cut at second 104. The [gateway log](../README.md#commit-waiting-reviews-together) placed seven at lookup, six before the write, ten at commit and one at receipt verification.
+
+Keep the ID and bytes after a 503. Of the next attempts, ten created a receipt and five returned an existing receipt. Six returned 429 and three ended without an HTTP status. All four trials recovered during arrivals and verified 172,800 receipts, including 115,200 replicated rows.
+
+Each PostgreSQL route received 48 scheduled reviews per second for five minutes. Each source could have eight pending reviews and advance eight lines beyond its last checkpoint. The collection wait stayed at 500 ms. The table shows confirmation p99 from scheduled arrival. Attempt counts combine both PostgreSQL routes.
+
+| Competing SQLite jobs | Planned p99 | Sudden p99 | 503 | 429 | No status |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Persistent rollback journal | 16.82 s | 16.93 s | 5 | 23 | 311 |
+| Repeat | 14.72 s | 11.25 s | 6 | 8 | 302 |
+| Write-ahead log | 8.60 s | 8.21 s | 10 | 6 | 304 |
+| Repeat | 10.26 s | 11.89 s | 3 | 23 | 311 |
+
+Two SQLite receivers and four [competing writers](#source-backlog-during-failover) shared the same SSD with PostgreSQL. Only the competing writers changed journal mode. Each kept `synchronous=FULL` and `fullfsync=ON`. They began writing at second 115, after the disconnect. Mean PostgreSQL log sync time on the sudden route from seconds 115 to 180 was 43.28 and 42.98 ms with rollback journals, then 33.49 and 37.28 ms with write-ahead logs.
+
+In the first two runs, [earlier checkpoints](README.md#reading-the-checkpoint-report) blocked the slowest 1% on the sudden route for an average of 11.13 and 6.01 s. Once eligible, the driver began writing within 0.05 ms on average. The final HTTP attempt averaged 471 and 547 ms. The receiver now [looks up a group](../../inventory_core/receiver.py) in one query. These trials cannot isolate its effect on p99 or establish performance on separate drives.
+
+An earlier control failed during restart. Both PostgreSQL gateways timed out in preflight and one SQLite producer exhausted its second checkpoint wait. Those three runs ended without a final audit. The other SQLite receiver recovered 7,200 receipts after its deadline. The driver now allows one fresh process after a preflight timeout and [audits a second producer stall](README.md#after-a-drain-timeout) after service returns. Injecting that stall into separate SQLite and PostgreSQL smoke tests recovered all 384 receipts in each. Both tests still failed the deadline.
+
 ## Delivery locks and upstream limits
 
 When several reviews return 503 together, compare `refusals_5s` with [`lock_waits_5s`](README.md#read-the-timing-report). A group can time out on the same lock several times. One delivery reports the waits for the group.

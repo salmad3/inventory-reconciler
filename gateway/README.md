@@ -186,7 +186,19 @@ The nine-second worker budget includes queue time and the wait to fill a group. 
 
 A `queue_timeout` means the request expired before dispatch. A `worker_timeout` means the worker budget expired during dispatch or execution. Both return HTTP 503. A single stalled worker can cause both outcomes. Retain the original ID and bytes for every unconfirmed request.
 
-The receiver validates each submission separately, then looks up eligible delivery IDs in one read snapshot. It releases that snapshot before opening registers or waiting for a writer. Invalid requests and existing receipts stay outside the write transaction. It rechecks each grant before writing and commits the remaining reviews together. A rollback leaves every new review in that transaction unconfirmed. On a synchronous pair, the worker verifies each committed receipt against the standby before returning it.
+The receiver validates each submission separately. PostgreSQL looks up the group's delivery IDs in one query. The worker releases the read snapshot before opening registers or waiting for a writer. Invalid requests and existing receipts stay outside the write transaction.
+
+Inside the transaction the worker rechecks each grant and looks up each ID again. A repeated ID sees the earlier decision in that group. A rollback leaves every new review unconfirmed. On a synchronous pair, the worker verifies each committed receipt against the standby before returning it.
+
+For a 503 during [sudden isolation](load/results.md#sudden-isolation), check the gateway log. The cause identifies the last stage the worker reached. A lost connection during commit can leave a durable receipt. Retry the original ID and bytes even if the first response never arrived.
+
+| Cause | Where the worker lost the connection |
+| --- | --- |
+| `connection_lookup` | During the group's read-only lookup |
+| `connection_prewrite` | While opening the write transaction, taking the lock or checking the pair |
+| `connection_write` | While processing reviews inside the transaction |
+| `connection_commit` | While finishing the transaction, before a successful commit reply |
+| `connection_verify` | A connection was unavailable when checking a new or existing receipt |
 
 If the PostgreSQL standby fails its readiness check, the next step depends on when replay paused.
 

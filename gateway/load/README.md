@@ -135,6 +135,8 @@ With `LOAD_TIMINGS=1`, `slowest_confirmations` tracks the 1% of reviews that too
 
 The report splits the first interval into time before the driver attempts to feed the line (`before_pipe_mean_ms`), time writing it to the producer pipe (`pipe_write_mean_ms`) and time from that write to the journal timestamp (`after_pipe_mean_ms`). Two measurements explain the time before the pipe. `late_at_source_mean_ms` measures how late the driver was when it reached the line. `credit_wait_mean_ms` measures how long that line then waited for checkpoint progress. Both are already part of `before_pipe_mean_ms`, which also includes reading the line. Replay preserves the first successful handoff. If the producer timestamps a line before the driver sees the write return, the report caps the intervals at the journal timestamp and increments `pipe_overlaps`.
 
+With an eight-line limit, line nine needs a verified checkpoint through line one. If that checkpoint arrives four seconds after line nine falls due, the window blocks it for four seconds, even if the driver reaches it five seconds late. `window_blocked_mean_ms` measures this overlap across the same slowest reviews. Subtract it from `before_pipe_mean_ms` to see how long the driver took to begin writing once the line was eligible.
+
 The driver uses a monotonic clock for arrivals and observations. It reads the wall clock just before each successful write to align the producer's journal and reply times with that schedule. `early_journal_stamps` counts journal timestamps that would appear at least a millisecond early against the initial wall clock. If the times still disagree at handoff, the drill checks receipts and replicas, then fails without reporting latency.
 
 `lines_advanced_by_sender` counts lines the consumer verified between polls. `checkpoint_poll_writes` counts polls that committed a new position. An idle poll still syncs the journal. Neither count measures physical writes.
@@ -178,7 +180,7 @@ If `caught_up_s` is zero, check `first_window_s` for an earlier qualifying inter
 
 ### After a drain timeout
 
-If the queues still need work 120 seconds after arrivals end, the drill fails. It stops the clients and gateways, then checks the original files, sender journals and receiver records. The `INTERRUPTED` report describes the state **after shutdown**. A write can finish between the last poll and shutdown.
+The drill fails if the queues still need work 120 seconds after arrivals end. It also fails if a producer times out waiting for capacity. If the producer times out again after service returns, the driver starts the shutdown audit early. In either case it stops the clients and gateways, then checks the original files, sender journals and receiver records. The `INTERRUPTED` report describes the state **after shutdown**. A write can finish between the last poll and shutdown.
 
 Compare `before.observed_confirmations` from the last polls with `before.acknowledged`, which includes every saved receipt that matched the receiver. The rows below account for the whole input.
 
