@@ -43,9 +43,18 @@ func (l *handlerLog) discardPartial() {
 	}
 }
 
-// Attribute complete 429 and 503 records to five-second windows. Pass
-// categories through the same allowlist used by the gateway itself.
-func (l *handlerLog) refusals(t *testing.T, start time.Time, bins map[int]map[string]int) {
+// A group reports lock timeouts on one delivery. Count its outcome once,
+// independently of the HTTP status returned to the other group members.
+type lockWindow struct {
+	Waits       int `json:"waits"`
+	Receipts    int `json:"receipts"`
+	Unavailable int `json:"unavailable"`
+	Other       int `json:"other"`
+}
+
+// Attribute complete records to five-second windows. Pass categories
+// through the same allowlist used by the gateway itself.
+func (l *handlerLog) windows(t *testing.T, start time.Time, bins map[int]map[string]int, locks map[int]lockWindow) {
 	t.Helper()
 	ends := l.ends
 	for line := range strings.Lines(l.raw.String()) {
@@ -57,17 +66,47 @@ func (l *handlerLog) refusals(t *testing.T, start time.Time, bins map[int]map[st
 		}
 		at := ends[0]
 		ends = ends[1:]
-		if !strings.Contains(line, "review delivery status=429 ") && !strings.Contains(line, "review delivery status=503 ") {
+		_, fields, delivery := strings.Cut(line, "review delivery status=")
+		if !delivery {
+			continue
+		}
+		status, _, _ := strings.Cut(fields, " ")
+		refused := status == "429" || status == "503"
+		hasWaits := locks != nil && strings.Contains(fields, "_waits=")
+		if !refused && !hasWaits {
 			continue
 		}
 		if at.Before(start) {
-			t.Fatal("refusal before scheduled arrivals")
+			t.Fatal("delivery before scheduled arrivals")
 		}
 		slot := int(at.Sub(start)/(5*time.Second)) * 5
+		if hasWaits {
+			total := 0
+			for _, n := range lockTimeouts(line) {
+				total += n
+			}
+			if total < 1 || total > 8 {
+				t.Fatal("invalid delivery lock counts")
+			}
+			w := locks[slot]
+			w.Waits += total
+			switch status {
+			case "200", "201":
+				w.Receipts++
+			case "503":
+				w.Unavailable++
+			default:
+				w.Other++
+			}
+			locks[slot] = w
+		}
+		if !refused {
+			continue
+		}
 		if bins[slot] == nil {
 			bins[slot] = map[string]int{}
 		}
-		if strings.Contains(line, "review delivery status=429 ") {
+		if status == "429" {
 			bins[slot]["overload"]++
 			continue
 		}
@@ -92,7 +131,7 @@ func TestRefusalsFollowCompleteLogRecords(t *testing.T) {
 	log.ends[1] = start.Add(5*time.Second - 1)
 	log.ends[2], log.ends[3] = start.Add(5*time.Second), start.Add(6*time.Second)
 	bins := map[int]map[string]int{}
-	log.refusals(t, start, bins)
+	log.windows(t, start, bins, nil)
 	if len(bins) != 2 || len(bins[0]) != 1 || bins[0]["serialization"] != 1 || len(bins[5]) != 2 || bins[5]["overload"] != 1 || bins[5]["unclassified"] != 1 {
 		t.Fatal(bins)
 	}
@@ -165,6 +204,24 @@ func TestLockAttributionIncludesRecoveredTransactions(t *testing.T) {
 	got := lockTimeouts(raw.String())
 	if len(got) != 2 || got["ordered_waits"] != 2 || got["concurrent_waits"] != 1 {
 		t.Fatal(got)
+	}
+}
+
+func TestLockWindowsUseOnlyTheReportingDelivery(t *testing.T) {
+	var log handlerLog
+	start := time.Now()
+	log.Write([]byte("INFO review delivery status=201 elapsed_ms=920 concurrent_waits=0 ordered_waits=1 final_waits=0 cause=none retries=0\n"))
+	log.Write([]byte("INFO review delivery status=503 elapsed_ms=7200 concurrent_waits=0 ordered_waits=6 final_waits=2 cause=delivery_lock_timeout retries=4\n"))
+	// Another member of the same group has the failure but no counters.
+	log.Write([]byte("INFO review delivery status=503 elapsed_ms=7200 cause=delivery_lock_timeout retries=0\n"))
+	log.Write([]byte("INFO review delivery status=503 elapsed_ms=1 ordered_waits=3"))
+	log.ends[0] = start.Add(5*time.Second - 1)
+	log.ends[1], log.ends[2] = start.Add(5*time.Second), start.Add(6*time.Second)
+	windows := map[int]lockWindow{}
+	log.windows(t, start, map[int]map[string]int{}, windows)
+	if len(windows) != 2 || windows[0] != (lockWindow{Waits: 1, Receipts: 1}) ||
+		windows[5] != (lockWindow{Waits: 8, Unavailable: 1}) {
+		t.Fatal(windows)
 	}
 }
 

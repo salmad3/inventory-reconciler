@@ -756,6 +756,7 @@ func (d *service) handlerReport(t *testing.T, start time.Time, report map[string
 	var groups []map[int]int
 	var failures, locks []map[string]int
 	bins := map[int]map[string]int{}
+	waitBins := map[int]lockWindow{}
 	var refused, attributed, changes, deferred, queued int
 	probes := map[string]int{"ready": 0, "unavailable": 0}
 	for _, g := range gateways {
@@ -766,7 +767,7 @@ func (d *service) handlerReport(t *testing.T, start time.Time, report map[string
 		queued += strings.Count(raw, "queued dispatch deferred")
 		probes["ready"] += strings.Count(raw, "storage probe ready=true ")
 		probes["unavailable"] += strings.Count(raw, "storage probe ready=false ")
-		g.responses.refusals(t, start, bins)
+		g.responses.windows(t, start, bins, waitBins)
 		samples := handlerTimes(raw)
 		handlers = append(handlers, samples)
 		refused += samples[429].Count + samples[503].Count
@@ -796,6 +797,18 @@ func (d *service) handlerReport(t *testing.T, start time.Time, report map[string
 	if attributed != refused {
 		t.Fatal("incomplete refusal timeline")
 	}
+	var timed, reported int
+	for _, window := range waitBins {
+		timed += window.Waits
+	}
+	for _, gateway := range locks {
+		for _, count := range gateway {
+			reported += count
+		}
+	}
+	if timed != reported {
+		t.Fatal("incomplete lock timeout timeline")
+	}
 	report["gateway_creates_logged"] = served
 	report["admission_changes"] = changes
 	report["standby_deferrals"] = deferred
@@ -821,5 +834,6 @@ func (d *service) handlerReport(t *testing.T, start time.Time, report map[string
 	}
 	report["diagnostics"] = failures
 	report["lock_timeouts"] = locks
+	report["lock_waits_5s"] = waitBins
 	report["refusals_5s"] = bins
 }

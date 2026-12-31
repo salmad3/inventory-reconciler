@@ -56,7 +56,7 @@ func (d *producerDrill) run(t *testing.T) {
 		d.stop(t, false)
 		if len(d.responses.ends) > 0 {
 			bins := map[int]map[string]int{}
-			d.responses.refusals(t, start, bins)
+			d.responses.windows(t, start, bins, nil)
 			raw := d.responses.raw.String()
 			t.Log("handler responses", handlerTimes(raw), "new receipts per commit", commitSizes(raw))
 			t.Log("refusals by five-second interval", bins)
