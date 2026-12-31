@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -73,6 +74,8 @@ func checkpointProfile(name string) bool {
 // Each source is an independent, retained NDJSON file. The producer never
 // sees a row before its scheduled arrival, even when it restarts at byte zero.
 type checkpointTrace struct {
+	writes                      producerSamples
+	sampleErr                   error
 	events                      chan checkpointPageResult
 	source, queue, path, binary string
 	peer, rate, rows            int
@@ -199,6 +202,11 @@ func (p *checkpointTrace) send(ctx context.Context) error {
 	if p.feed != nil {
 		cmd.Args = append(cmd.Args, "-max-ahead", strconv.Itoa(p.feed.limit))
 	}
+	var samples bytes.Buffer
+	if os.Getenv("LOAD_TIMINGS") == "1" {
+		cmd.Args = append(cmd.Args, "-timings")
+		cmd.Stderr = &samples
+	}
 	pipe, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -227,7 +235,11 @@ func (p *checkpointTrace) send(ctx context.Context) error {
 		p.offers[i].record(due, reached, granted, began, time.Now())
 	}
 	pipe.Close()
-	if exit := cmd.Wait(); exit != nil {
+	exit := cmd.Wait()
+	if cmd.Stderr != nil && p.sampleErr == nil && (exit == nil || cmd.ProcessState.ExitCode() == -1) {
+		p.sampleErr = p.writes.add(samples.Bytes())
+	}
+	if exit != nil {
 		return exit
 	}
 	return err
@@ -607,6 +619,9 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 		saves += src.saves
 		restarts += src.restarts
 		timeouts += src.timeouts
+		if src.sampleErr != nil && timingErr == nil {
+			timingErr = src.sampleErr
+		}
 		if src.last.Confirmed != int64(src.rows) {
 			t.Fatal("incomplete checkpoint")
 		}
@@ -710,6 +725,7 @@ func (d *service) auditSources(t *testing.T, p stage, mode string, sources []*ch
 		result["checkpoint_poll_writes"] = saves
 		result["slowest_confirmations"] = checkpointTail(complete, clocks)
 		result["source_5s"] = checkpointFlow(p.rate, clocks, complete)
+		result["producer_5s"] = producerWindows(sources, start)
 		if dwell := os.Getenv("LOAD_COMMIT_WAIT"); dwell != "" {
 			v, err := time.ParseDuration(dwell)
 			check(t, err)

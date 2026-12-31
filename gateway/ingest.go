@@ -133,13 +133,24 @@ func readSource(ctx context.Context, src io.Reader, items chan<- inputRow, outst
 	}
 }
 
+// All durations exclude collection. A refusal never counts as a commit.
+type ingestSample struct {
+	End      int64 `json:"ended_unix_us"`
+	Rows     int   `json:"rows"`
+	Refusals int   `json:"refusals"`
+	Prior    int64 `json:"prior_us"`
+	Access   int64 `json:"access_us"`
+	Commit   int64 `json:"commit_us"`
+}
+
 // A windowed producer may commit several prefixes of one collected
 // batch. Share one retry budget and backoff across all those commits.
 type capacityWaiter struct {
-	end     time.Time
-	step    time.Duration
-	journal string
-	refill  time.Time
+	attempt, opened, prepared time.Time
+	end                       time.Time
+	step                      time.Duration
+	journal                   string
+	refill                    time.Time
 }
 
 const capacityStep = 25 * time.Millisecond
@@ -305,13 +316,24 @@ func (b *outbox) ingestSource(ctx context.Context, src io.ReadCloser, out io.Wri
 				retry = b.capacityWait(capacityWait)
 			}
 			var saved []entry
-			_, err := retry.run(ctx, func() error {
+			began := time.Now()
+			refusals, err := retry.run(ctx, func() error {
+				if b.ingestTimings != nil {
+					retry.attempt = time.Now()
+				}
 				var err error
 				saved, err = b.storeSourceRows(rows, b.windowed, position, itemsToWrite[:len(rows)], retry)
 				return err
 			})
 			if err != nil {
 				return err
+			}
+			if b.ingestTimings != nil {
+				now := time.Now()
+				// The queue is unlocked before diagnostics reach the pipe.
+				_ = b.ingestTimings.Encode(ingestSample{End: now.UnixMicro(), Rows: len(saved), Refusals: refusals,
+					Prior: retry.attempt.Sub(began).Microseconds(), Access: retry.opened.Sub(retry.attempt).Microseconds(),
+					Commit: now.Sub(retry.prepared).Microseconds()})
 			}
 			position = itemsToWrite[len(saved)-1].prefix
 			for i := range saved {

@@ -23,6 +23,7 @@ const (
 // Each box belongs to one HTTPS origin and enrolled sender. No keys are
 // copied into the queue. The operator owns its directory and all ancestors.
 type outbox struct {
+	ingestTimings                     *json.Encoder
 	root, jobs, done, binding, active string
 	journalFile                       os.FileInfo
 	volumes                           *storageGuard

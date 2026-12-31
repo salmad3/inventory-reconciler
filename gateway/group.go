@@ -278,6 +278,10 @@ func (b *outbox) storeSourceRows(rows []evidence, prefix bool, before sourcePref
 	}
 	entries := make([]entry, 0, len(rows))
 	err := b.groupTx(true, func(j journal) error {
+		if wait != nil && b.ingestTimings != nil {
+			wait.opened = time.Now()
+			defer func() { wait.prepared = time.Now() }()
+		}
 		mark, err := j.prefix()
 		if err != nil {
 			return err

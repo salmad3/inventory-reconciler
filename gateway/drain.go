@@ -543,6 +543,7 @@ func runOutbox(ctx context.Context, args []string) error {
 			fs.BoolVar(&timings, "timings", false, "emit private operation timings to stderr")
 		}
 	case "ingest":
+		fs.BoolVar(&timings, "timings", false, "emit private journal timings to stderr")
 		fs.IntVar(&window, "window", 0, "soft limit on unconfirmed reviews (zero uses the queue limit)")
 		fs.IntVar(&ahead, "max-ahead", 0, "limit source lines beyond the saved checkpoint (requires -window and -source-id, zero disables)")
 		fs.DurationVar(&capacityWait, "capacity-wait", 0, "retry a full batch for up to this duration (maximum 1m)")
@@ -670,6 +671,9 @@ func runOutbox(ctx context.Context, args []string) error {
 			if err := b.limitAhead(ahead); err != nil {
 				return err
 			}
+		}
+		if timings {
+			b.ingestTimings = json.NewEncoder(os.Stderr)
 		}
 		return b.ingestSource(ctx, os.Stdin, os.Stdout, dwell, capacityWait, source)
 	}
