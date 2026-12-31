@@ -162,7 +162,7 @@ Eight consecutive verified replies within 125 ms each can restore one slot. Chan
 
 If a worker reports a database connection failure, startup, shutdown or a failed primary or standby check, the [gateway](storage_gate.go) pauses new submissions. One admitted request at a time runs the read-only startup check without sending the review body. The first check can run after 150 ms. Further failures increase the interval to 300, 600 and finally 750 ms. A successful check lets one review through. Only a verified receipt restores normal concurrency.
 
-On a replicated store, a read-only readiness check can retry once if the database connection fails or the database is still starting. The worker waits 150 ms and checks that the configured pair is unchanged. This applies to preflight, warmup and recovery probes. A failed role or replication check ends the attempt.
+On a replicated store, a read-only readiness check can retry once after a connection failure or during database startup. If both connection attempts time out, the worker can try a third time. Before each retry it waits 150 ms and checks that the configured pair is unchanged. A failed role or replication check ends the attempt. These rules apply to preflight, warmup and recovery probes.
 
 Waiting requests keep their slots. The gateway allows 3.5 seconds for storage recovery by default, measured from the start of admission. Set `-storage-wait` to a positive duration up to nine seconds. Admission, recovery and delivery share a 13-second deadline. A request that spends nine seconds waiting has at most four seconds left for the worker.
 
@@ -279,7 +279,7 @@ Treat `-rate` as a ceiling per consumer. Allow for retries when comparing the co
 
 Omit `-watch` for one pass through the directory. A single pass returns a nonzero status if it sees outstanding or held work. A grouped watcher scans again immediately if it clears a full batch or sees more entries when it saves the last receipt. The next send still respects the rate limit. When the queue empties, the watcher polls every 40 ms for one second, then returns to 250 ms. Pending or held work restores the slower cadence. File queues always use 250 ms. A one-shot drain attempts each eligible ID once. A transport failure or transient response saves a jittered retry time on disk and slows the route. Delays start at 200 ms and grow to under 52 seconds. An interrupted send can reach the receiver before the queue records its reply. After restart the receiver returns the original receipt for matching bytes.
 
-A grouped watcher remembers up to 16 IDs after transient responses or interrupted sends. A verified reply lets it revisit several refused IDs before finishing the batch. With one refusal it normally waits for the end of the batch. Each retry requires a fresh journal read. The watcher respects the saved deadline and [route pause](recovery.md#route-around-a-gateway-outage) and retries an ID at most once per pass.
+A grouped watcher tracks up to 16 refused or interrupted sends. After a verified reply, it can retry several IDs before finishing the batch. It checks each saved retry time separately and keeps later IDs for the next verified reply. With a single refusal it normally waits for the end of the batch. Each retry requires a fresh journal read and respects the [route pause](recovery.md#route-around-a-gateway-outage). The watcher retries an ID at most once per pass.
 
 With [`-advance`](#resume-a-retained-source), the consumer starts each scan with pending entries from the next eight source lines after the checkpoint. A random message ID can otherwise sort behind much newer work. One gap can block the producer, so a watcher in this mode revisits even a single eligible ID after a verified reply. After a restart, it can send later lines while a saved retry deadline runs down. The checkpoint still stops at the first missing receipt.
 
@@ -338,7 +338,7 @@ Add `-capacity-wait 5s` to retry a group when the queue lacks space. The produce
 
 Use `-window 4` to stop this stream from adding new reviews when the queue already has four unconfirmed entries, including holds. The window can range from one through the queue limit. Other producers retain their own limits. When space is tight, the stream commits the first rows that fit. All parts of the collected batch share one retry budget. The producer can exit with status 75 after committing part of that batch. Each complete output line identifies one committed group.
 
-For delays of at least 100 ms before a retry, a windowed producer checks the journal’s modification time every 25–50 ms. A change prompts an earlier capacity check under lock. If the timestamp stays the same or the lookup fails, the regular retry still applies.
+When the queue is full, a windowed producer records the journal’s modification time under the queue lock. For retry delays of at least 100 ms, it checks for changes every 25–50 ms. This catches receipts saved between unlocking and sleeping. A change prompts another capacity check under lock. If the timestamp stays the same or the lookup fails, the regular retry still applies.
 
 With `-source-id` and `-window`, several receipts can free slots in quick succession. If only part of a batch fits and at least 400 ms of the capacity budget remains, the producer allows up to 200 ms for the rest to fit. It then accepts as many rows as it can. Each batch gets one such pause within its original deadline.
 
@@ -349,6 +349,8 @@ Retain each input until a complete output line confirms its ID and digest. An in
 After delivery, `outbox show` includes `receipt_unix_us` for new confirmations. It records when the sender observed the successful reply, before the confirmation was persisted. The optional `final_attempt_us` field measures the last successful HTTP attempt, including receipt validation. Older records can lack both fields.
 
 For a private investigation, add `-timings` to `outbox drain`. It writes one JSON record per completed sender operation to standard error. Redirect it to a protected, fast sink. An unread pipe can delay the sender. The samples contain a phase, an end timestamp and elapsed microseconds. Each completed POST also records one of five outcomes. These distinguish verified receipts, HTTP 429, HTTP 503, retryable attempts with no status, and all other failures. If the previous saved status for that same ID was 503, `after_503` distinguishes a new receipt from a replay or another failure. The samples can reveal traffic patterns. Preserve the normal outbox and receipt checks even when collecting diagnostics.
+
+If the queue fills, run `outbox ingest` with `-timings` as well. Its [producer timings](load/README.md#reading-the-checkpoint-report) separate waits for space from the time to open and commit the journal. Read standard error continuously and keep it private. Use the replies on standard output to track accepted rows.
 
 ### Resume a retained source
 

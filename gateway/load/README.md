@@ -153,6 +153,17 @@ Use `source_5s` with `LOAD_TIMINGS=1` to locate a growing queue. Each interval c
 
 The five counts sum to all arrivals due so far minus all observed confirmations. Compare `oldest_source_ms`, the age of the oldest line still before the pipe, with the queue depth. A full window can leave many lines upstream while only one line per source waits directly for space.
 
+When `awaiting_reply` grows, compare `producer_5s` with `sender_timings`. With `LOAD_TIMINGS=1`, the driver sums producer times across sources in five-second intervals. Each group falls in the interval when its journal operation finished.
+
+| Producer field | What it measures |
+| --- | --- |
+| `groups`, `rows` | Completed groups and the rows they covered, including replays. |
+| `refusals`, `prior_us` | Earlier attempts that found no room and the microseconds those attempts and their backoff took. |
+| `access_us` | Microseconds spent preparing the successful attempt, acquiring the lock, opening the journal and checking its identity. |
+| `commit_us` | Microseconds from the end of the transaction callback through commit, close and unlock. |
+
+Divide each duration by `groups` for the mean per group. The timings exclude the wait to collect a batch. A killed producer can lose its last sample. Check delivery against the receipts and the retained files.
+
 Each backlog includes `floor_p99_ms`, the [lower bound](../tail_test.go) on its p99 given the peak number waiting and the arrival rate. If the enqueue floor alone exceeds the confirmation target, the run has already missed it. Later retries can recover receipts but cannot erase that wait.
 
 If `before_journal_mean_ms` dominates and `enqueue_backlog` keeps growing, check the [retained inputs and storage placement](results.md#checkpoint-writes-and-cutover-recovery). Keep the original arrival clock running. Move competing writers off the device or reduce concurrent producers, then repeat at the same arrival rate before increasing queue capacity.

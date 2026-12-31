@@ -15,6 +15,28 @@ In separate tests of the [shutdown audit](README.md#after-a-drain-timeout), a lo
 | SQLite | 270 | 292 | 5 | 1 | 86 |
 | PostgreSQL | 266 | 290 | 3 | 3 | 88 |
 
+## Producer waits under contention
+
+If a full queue keeps the producer waiting, compare `OUTBOX_WAIT=750ms` with the [500 ms setting](#checkpoint-delivery-under-load). At three reviews per second per source, a third review can join the batch after 667 ms. On the sudden route the producers recorded 4,706 and 4,631 completed groups, compared with 5,884 at 500 ms. Each run covered 14,400 reviews on that route.
+
+The [four workloads](#backpressure-during-restarts) shared one SSD and used the same collection wait within each run. The code, arrival rate, queue limits and [competing write schedule](#source-backlog-during-failover) stayed the same. PostgreSQL p99 includes all time between scheduled arrival and observed confirmation. The last two columns count attempts across both routes.
+
+| Collection wait | Planned | Sudden | Planned 503 | Sudden 503 | HTTP 429 | No status |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 750 ms, first run | 10.23 s | 12.40 s | 0 | 7 | 20 | 296 |
+| 750 ms, second run | 18.47 s | 15.10 s | 0 | 2 | 52 | 301 |
+| 500 ms | 23.21 s | 30.99 s | 8 | 5 | 56 | 305 |
+
+For reviews due in the last 15 seconds, sudden-route p99 was lowest at 500 ms. It measured 0.84 s against 1.60 s and 1.56 s at 750 ms. Storage performance also varied. Mean log sync time on that route during seconds 115–180 was 48.25 ms at 500 ms, compared with 38.16 ms and 34.40 ms at 750 ms. The trials cannot isolate the effect of the collection wait.
+
+In the 500 ms run the driver reached the slowest 1% of sudden-route reviews an average of 20.62 s late. At second 220 it had yet to reach 1,288 of the 1,496 outstanding reviews. A run before the [retry fixes](../retry_test.go) recorded 26.99 s on this route. A separate experiment that read the next batch while saving receipts reached 31.13 s and both SQLite controls missed recovery during arrivals. The sender still reads the next batch separately.
+
+Use [producer timings](README.md#reading-the-checkpoint-report) to check short stalls. During seconds 165–170 of the second 750 ms run, 240 reviews came due on the planned route and the driver observed 25 confirmations. The seven producer groups that finished then averaged 5.23 s on earlier refusals and backoff. At second 185 the backlog reached 901 reviews.
+
+All 14 sudden-route 503s coincided with broken database connections during isolation. The eight on the planned route came from delivery lock timeouts during the replication cut at second 50. The next attempts after a saved 503 returned 14 new receipts, four existing receipts and three 429s. One attempt had no HTTP status.
+
+Every receiver met the [recovery target](README.md#reading-the-checkpoint-report). The three runs verified 129,600 receipts and 86,400 PostgreSQL replica rows. All scheduled gateway restarts passed. One journal timestamp appeared early against the initial wall clock and passed the check against the actual handoff.
+
 ## Backpressure during restarts
 
 Check the [source backlog](README.md#reading-the-checkpoint-report) before raising the sender limit. At second 220 of the first repeat below, the sudden route had 1,212 outstanding reviews. The driver had yet to reach 1,004 lines. Another 16 waited for checkpoint space, 165 for a reply and 27 for a checkpoint. All 16 sources had reached their 12-line limit.
@@ -39,7 +61,7 @@ The sudden route confirmed 40.23 and 46.63 reviews per second during seconds 115
 
 The six 503s on the planned route occurred during a pause in standby replay. An earlier trial with SQLite rollback journals also recorded eight 503s during a pause. [PostgreSQL tests](../../tests/test_replication.py) reproduced failures on either side of a commit. Before writing, the receiver can wait after rollback releases the lock. After commit, it [reads both copies of the receipt again](../README.md#commit-waiting-reviews-together) on the original connections.
 
-Three earlier trials ended before either PostgreSQL audit could finish. In each trial both gateways due to restart at second 216 failed to start. The last pair failed preflight. The cause remains unknown.
+Three earlier trials ended before either PostgreSQL audit could finish. In each trial both gateways due to restart at second 216 failed to start. The last pair failed preflight. Those logs cannot identify the cause. A separate [PostgreSQL test](../../tests/test_replication.py) stalls two primary connections in a row. The read-only check now succeeds on its third attempt. A change to the configured pair still stops the retry.
 
 In a separate trial, PostgreSQL wrote its logs to dedicated disk images on the same SSD. Mean log sync time on the sudden route reached 182.59 ms during seconds 115–180. Planned and sudden p99 reached 92.83 s and 91.97 s. Both receivers missed the recovery target and verified all receipts after arrivals stopped.
 
